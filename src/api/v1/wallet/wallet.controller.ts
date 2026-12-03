@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Patch, Post, Req, Res } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Param, Patch, Post, Req, Res} from '@nestjs/common';
 import { WalletService } from './wallet.service';
 import { CreateWalletDto } from './dto/create-wallet.dto';
 import { WalletAddressDto } from './dto/wallet-address.dto';
@@ -15,6 +15,21 @@ export class WalletController {
   ) {
     const wallet = await this.walletService.create(createWalletDto, req.device);
     response.status(201).json({ wallet });
+  }
+
+  @Delete('delete')
+  async delete(
+    @Req() req: any,
+    @Res() response,
+    @Body() createWalletDto: CreateWalletDto,
+  ) {
+    if (process.env.ENVIRONMENT == 'prod') {
+      await this.walletService.removeWalletFromListener(
+        createWalletDto,
+        req.device._id,
+      );
+    }
+    response.status(200).json({ success: true });
   }
 
   @Get('/:chain/address/:walletAddress')

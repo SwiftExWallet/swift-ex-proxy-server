@@ -31,7 +31,7 @@ export class WalletService {
     private readonly walletRepo: WalletRepository,
     private readonly httpService: HttpService,
     private readonly walletSyncFailedService: WalletSyncFailedService,
-    private readonly stellarService: StellarService
+    private readonly stellarService: StellarService,
   ) {}
 
   async create(
@@ -69,6 +69,31 @@ export class WalletService {
         syncError: error,
       });
       console.error('addWalletToListener faild', error);
+    }
+  }
+
+  async removeWalletFromListener(
+    wallet: CreateWalletDto,
+    deviceId: mongoose.Schema.Types.ObjectId,
+  ) {
+    try {
+      const headers = {
+        Authorization: `Bearer ${process.env.AUTH_TOKEN}`,
+        'Content-Type': 'application/json',
+      };
+      await this.httpService.delete(
+        process.env.LISTENER_API_URL as string,
+        {
+          userId: deviceId,
+          addresses: {
+            xlm: wallet.addresses.xlm,
+            multi: wallet.addresses.multi?.toLowerCase() || '',
+          },
+        },
+        headers,
+      );
+    } catch (error) {
+      this.logger.error('removeWalletFromListener failed', error);
     }
   }
 

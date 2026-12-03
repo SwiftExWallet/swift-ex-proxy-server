@@ -125,14 +125,6 @@ export class AppModule {
           path: '/api/v1/signing/verify',
           method: RequestMethod.POST,
         },
-        {
-          path: '/api/v1/bridge',
-          method: RequestMethod.ALL,
-        },
-        {
-          path: '/api/v1/bridge/{*path}',
-          method: RequestMethod.ALL,
-        },
       )
       .forRoutes('*');
   }

@@ -34,6 +34,7 @@ const WALLET_REQUIRED_ROUTE_PREFIXES = [
   'api/v1/evm',
   'api/v1/transaction-history',
   'api/v1/soroswap',
+  'api/v1/bridge',
 ];
 const WALLET_REQUIRED_ROUTE_PATHS = ['api/v1/swap'];
 const DEVICE_REQUIRED_ROUTE_PREFIXES = ['api/v1/wallet', 'api/v1/portfolio'];

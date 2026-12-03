@@ -100,21 +100,23 @@ describe('DeviceAuthTokenMiddleware', () => {
     },
   );
 
-  it('allows bridge routes without authentication', async () => {
-    const next = jest.fn();
+  it.each([
+    ['POST', '/api/v1/bridge'],
+    ['POST', '/api/v1/bridge/quote'],
+    ['POST', '/api/v1/bridge/transfer-id/evm-signature'],
+    ['POST', '/api/v1/bridge/transfer-id/stellar-signature'],
+    ['GET', '/api/v1/bridge/transfer-id'],
+  ])(
+    'requires wallet authentication for bridge %s %s',
+    async (method, originalUrl) => {
+      const next = jest.fn();
 
-    await middleware.use(
-      {
-        method: 'GET',
-        originalUrl: '/api/v1/bridge/transfer-id',
-        headers: {},
-      },
-      {} as any,
-      next,
-    );
-
-    expect(next).toHaveBeenCalledTimes(1);
-  });
+      await expect(
+        middleware.use({ method, originalUrl, headers: {} }, {} as any, next),
+      ).rejects.toThrow(UnauthorizedException);
+      expect(next).not.toHaveBeenCalled();
+    },
+  );
 
   it('sets req.device from a verified token payload', async () => {
     const req = requestWithToken();

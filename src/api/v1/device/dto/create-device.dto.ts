@@ -1,5 +1,5 @@
 import { Type } from 'class-transformer';
-import { IsNotEmpty, IsOptional, ValidateNested } from 'class-validator';
+import { IsNotEmpty, IsOptional, IsString, ValidateNested} from 'class-validator';
 import { DeviceAttestationDto } from './device-attestation.dto';
 
 export class CreateDeviceDto {
@@ -25,4 +25,8 @@ export class CreateDeviceDto {
   @ValidateNested()
   @Type(() => DeviceAttestationDto)
   attestation?: DeviceAttestationDto;
+
+  @IsOptional()
+  @IsString()
+  referralCode?: string;
 }
