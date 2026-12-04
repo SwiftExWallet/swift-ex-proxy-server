@@ -43,6 +43,7 @@ import {
   withProviderControls,
 } from '../../common/utils/retry.util';
 import { createProviderBadRequestException } from '../../common/utils/provider-error.util';
+import { SWIFTEX_TAG } from '../../common/constants/swiftex-tracking';
 import {
   getOneInchAllowedHosts,
   validateProviderUrl,
@@ -410,7 +411,7 @@ export class InchService implements OnModuleInit {
         preset: 'fast',
         walletAddress,
         hashLock,
-        source: 'APP',
+        source: SWIFTEX_TAG,
         ...(requiresApprovalTransaction && {
           additionalAuctionStartDelay: 20,
         }),

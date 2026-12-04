@@ -54,6 +54,7 @@ import {
 } from '../../common/helpers/requestWallet';
 import { PortfolioService } from '../../portfolio/portfolio.service';
 import { resolveOneInchUrls } from '../../common/config/one-inch-url.config';
+import { SWIFTEX_TAG } from '../../common/constants/swiftex-tracking';
 
 interface RedisOrderSecretState {
   secrets: string[];
@@ -436,7 +437,7 @@ export class FusionNativeService {
         walletAddress: walletAddress,
         hashLock,
         preset,
-        source: 'APP',
+        source: SWIFTEX_TAG,
         secretHashes,
       });
 

@@ -13,12 +13,14 @@ import {
   Contract,
   FeeBumpTransaction,
   Horizon,
+  Memo,
   Networks,
   TransactionBuilder,
   nativeToScVal,
   rpc,
   scValToNative,
 } from '@stellar/stellar-sdk';
+import { SWIFTEX_TAG } from '../common/constants/swiftex-tracking';
 
 import {
   QuoteResponse,
@@ -1171,6 +1173,7 @@ export class SoroswapService {
         {
           fee: BASE_FEE,
           networkPassphrase: this.passphrase,
+          memo: Memo.text(SWIFTEX_TAG),
         },
       )
         .addOperation(operation)
