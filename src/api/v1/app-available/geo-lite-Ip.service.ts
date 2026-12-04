@@ -1,6 +1,6 @@
 import { Injectable, OnModuleInit, Logger } from '@nestjs/common';
 import * as maxmind from 'maxmind';
-import restrictedCountries from './util/restrictedCountries.json';
+import * as restrictedCountries from './util/restrictedCountries.json';
 
 export interface IPResult {
   countryCode: string | null;

@@ -8,6 +8,7 @@ import {
   NotEquals,
   ValidateIf,
 } from 'class-validator';
+import { Transform } from 'class-transformer';
 import { Side } from '../moonpay/dto/moonpay.dto';
 import { OnOffRampProvider } from '../on-off-ramp-provider.enum';
 
@@ -171,6 +172,10 @@ export class OnOffRampOrderPayloadDto {
   @ValidateIf(
     (payload: RampPayload) =>
       isAlchemyProvider(payload.provider) && payload.side === 'sell',
+  )
+  // The app can send this as a number; accept it and pass a string on.
+  @Transform(({ value }: { value: unknown }) =>
+    typeof value === 'number' && Number.isFinite(value) ? String(value) : value,
   )
   @IsString()
   @IsNotEmpty()

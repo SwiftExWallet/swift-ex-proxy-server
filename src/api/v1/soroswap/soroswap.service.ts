@@ -122,7 +122,7 @@ export class SoroswapService {
     this.validateWallet(this.queryAccount);
 
     this.server = new rpc.Server(
-      process.env.STELLAR_RPC_URL ||
+      process.env.PROVIDER_RPC_SRB ||
         'https://soroban-testnet.stellar.org',
     );
 

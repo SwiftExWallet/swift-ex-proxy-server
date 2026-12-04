@@ -24,11 +24,12 @@ import { StellarService } from './stellar/stellar.service';
 import { CircleService } from './circle/circle.service';
 import { StellarToEvmService } from './stellar-to-evm.service';
 import { BridgeDirection } from './types/bridge-direction.type';
-import { calculateBridgeQuote } from './bridge-fee';
+import { calculateBridgeQuote, calculateBridgeQuoteV2 } from './bridge-fee';
 import { Wallet, walletContainsAddress } from '../common/helpers/requestWallet';
-import { rpc } from '@stellar/stellar-sdk';
+import { Networks, rpc } from '@stellar/stellar-sdk';
 import {
   EvmSourceChain,
+  EvmSourceChainDescriptor,
   getEvmSourceChainDescriptor,
 } from './evm/evm-source-chain';
 
@@ -92,6 +93,7 @@ export class BridgeService {
       return this.stellarToEvm.quote(dto);
     }
     const source = getEvmSourceChainDescriptor(dto.sourceChain);
+    this.assertSameNetwork(source);
     if (dto.fast && !source.supportsFastTransfer) {
       throw new BadRequestException(
         `${source.key} supports standard bridge finality only`,
@@ -103,11 +105,13 @@ export class BridgeService {
 
     const amount = this.parseAmount(dto.amount);
 
-    const [balance, feeBps, hasTrustline] = await Promise.all([
+    const isV2 = source.routerVersion === 'v2';
+    const [balance, feeBps, hasTrustline, minBridgeAmount] = await Promise.all([
       this.evm.balance(source.key, evmAddress),
       this.evm.feeBps(source.key),
 
       this.stellar.hasUsdcTrustline(dto.stellarAddress),
+      isV2 ? this.evm.minBridgeAmount(source.key) : Promise.resolve(0n),
     ]);
 
     if (balance < amount) {
@@ -129,6 +133,26 @@ export class BridgeService {
 
     if (!circleFee) {
       throw new BadRequestException('Circle fee unavailable.');
+    }
+
+    if (isV2) {
+      let forwardFee: bigint | undefined;
+      if (circleFee.forwardFee !== undefined) {
+        if (!/^\d+$/.test(circleFee.forwardFee)) {
+          throw new BadRequestException('Circle forwarding fee is invalid.');
+        }
+        forwardFee = BigInt(circleFee.forwardFee);
+      }
+      const v2 = calculateBridgeQuoteV2(
+        amount,
+        feeBps,
+        circleFee.minimumFee,
+        dto.fast,
+        minBridgeAmount,
+        forwardFee,
+      );
+      // v2 router pulls exactly `amount`; maxFee comes out of the protocol fee.
+      return this.quoteResponse(source, evmAddress, dto, amount, finalityThreshold, feeBps, v2);
     }
 
     const calculated = this.calculateQuote(
@@ -168,8 +192,32 @@ export class BridgeService {
       );
     }
 
+    return this.quoteResponse(
+      source,
+      evmAddress,
+      dto,
+      amount,
+      finalityThreshold,
+      feeBps,
+      calculated,
+    );
+  }
+
+  private quoteResponse(
+    source: EvmSourceChainDescriptor,
+    evmAddress: string,
+    dto: BridgeQuoteDto,
+    amount: bigint,
+    finalityThreshold: number,
+    feeBps: bigint,
+    calculated: { protocolFee: bigint; maxFee: bigint; minimumReceived: bigint },
+  ) {
     return {
       sourceChain: source.key,
+
+      network: source.network,
+
+      routerVersion: source.routerVersion,
 
       sourceChainId: source.chainId,
 
@@ -244,9 +292,16 @@ export class BridgeService {
     return this.prepareNext(transfer);
   }
 
-  private async prepareNext(transfer: BridgeTransfer): Promise<BridgeTransfer> {
+  private approvalAmount(transfer: BridgeTransfer): bigint {
     const amount = BigInt(transfer.amountRaw);
-    const amountWithMaxFee = amount + BigInt(transfer.maxFee);
+    const source = getEvmSourceChainDescriptor(this.sourceChain(transfer));
+    return source.routerVersion === 'v2'
+      ? amount
+      : amount + BigInt(transfer.maxFee);
+  }
+
+  private async prepareNext(transfer: BridgeTransfer): Promise<BridgeTransfer> {
+    const amountWithMaxFee = this.approvalAmount(transfer);
     const sourceChain = this.sourceChain(transfer);
 
     const allowance = await this.evm.allowance(
@@ -353,7 +408,7 @@ export class BridgeService {
 
         transfer.evmAddress,
 
-        BigInt(transfer.amountRaw) + BigInt(transfer.maxFee),
+        this.approvalAmount(transfer),
       );
 
       await this.bridgeRepository.update(transfer.id, {
@@ -699,6 +754,7 @@ export class BridgeService {
   private sourceChain(transfer: BridgeTransfer): EvmSourceChain {
     const sourceChain = transfer.sourceChain ?? EvmSourceChain.SEPOLIA;
     const source = getEvmSourceChainDescriptor(sourceChain);
+    this.assertSameNetwork(source);
     const snapshots = [
       [transfer.sourceChainId, source.chainId],
       [transfer.sourceDomain, source.circleDomain],
@@ -716,6 +772,20 @@ export class BridgeService {
       }
     }
     return sourceChain;
+  }
+
+  /**
+   * Stellar forwarder/issuer and the Circle Iris URL come from env and exist for one network
+   * per deployment. A mainnet EVM chain on a testnet-configured instance (or vice versa) would
+   * burn USDC toward a forwarder/attestation service that can never complete it.
+   */
+  private assertSameNetwork(source: EvmSourceChainDescriptor): void {
+    const stellarMainnet = this.stellar.network === Networks.PUBLIC;
+    if ((source.network === 'mainnet') !== stellarMainnet) {
+      throw new BadRequestException(
+        `${source.key} is a ${source.network} chain; this bridge is configured for Stellar ${stellarMainnet ? 'mainnet' : 'testnet'}`,
+      );
+    }
   }
 
   private assertReverseSource(sourceChain?: EvmSourceChain): void {

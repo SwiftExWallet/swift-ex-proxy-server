@@ -14,6 +14,7 @@ describe('EVM to Stellar source chains', () => {
     [EvmSourceChain.BASE_SEPOLIA]: 'https://base.rpc.invalid',
     [EvmSourceChain.OPTIMISM_SEPOLIA]: 'https://optimism.rpc.invalid',
     [EvmSourceChain.AVALANCHE_FUJI]: 'https://avalanche.rpc.invalid',
+    [EvmSourceChain.ARBITRUM]: 'https://arbitrum-mainnet.rpc.invalid',
   };
   const config = new ConfigService({
     blockchain: {
@@ -81,9 +82,53 @@ describe('EVM to Stellar source chains', () => {
         messageTransmitterAddress:
           '0xE737e5cEBEEBa77EFE34D4aa090756590b1CE275',
         supportsFastTransfer: supportsFast,
+        network: 'testnet',
+        routerVersion: 'v1',
       });
     },
   );
+
+  describe('Arbitrum mainnet (env-configured)', () => {
+    const env = {
+      ARBITRUM_ROUTER_ADDRESS: '0xa96dbed64b4743f90781bfcd14dbb8f58f06ad20',
+      ARBITRUM_USDC_ADDRESS: '0xaf88d065e77c8cC2239327C5EDb3A432268e5831',
+      ARBITRUM_TOKEN_MESSENGER_V2_ADDRESS:
+        '0x28b5a0e9C621a5BadaA536219b3a228C8168cf5d',
+      ARBITRUM_MESSAGE_TRANSMITTER_V2_ADDRESS:
+        '0x81D40F21F12A8F0E3252Bccb954D722d4c464B64',
+    };
+    beforeEach(() => Object.assign(process.env, env));
+    afterEach(() => {
+      for (const key of Object.keys(env)) delete process.env[key];
+    });
+
+    it('fails closed when a deployment address is missing or invalid', () => {
+      delete process.env.ARBITRUM_ROUTER_ADDRESS;
+      expect(() =>
+        resolveEvmSourceChain(config, EvmSourceChain.ARBITRUM),
+      ).toThrow(/ARBITRUM_ROUTER_ADDRESS/);
+      process.env.ARBITRUM_ROUTER_ADDRESS = '0x1234';
+      expect(() =>
+        resolveEvmSourceChain(config, EvmSourceChain.ARBITRUM),
+      ).toThrow(/ARBITRUM_ROUTER_ADDRESS/);
+    });
+
+  it('resolves Arbitrum mainnet to the v2 router and mainnet CCTP contracts', () => {
+    expect(resolveEvmSourceChain(config, EvmSourceChain.ARBITRUM)).toEqual({
+      key: EvmSourceChain.ARBITRUM,
+      chainId: 42161,
+      circleDomain: 3,
+      rpcUrl: rpcUrls[EvmSourceChain.ARBITRUM],
+      usdcAddress: '0xaf88d065e77c8cC2239327C5EDb3A432268e5831',
+      routerAddress: '0xA96DbEd64b4743f90781bFcd14dbb8f58f06aD20',
+      tokenMessengerAddress: '0x28b5a0e9C621a5BadaA536219b3a228C8168cf5d',
+      messageTransmitterAddress: '0x81D40F21F12A8F0E3252Bccb954D722d4c464B64',
+      supportsFastTransfer: true,
+      network: 'mainnet',
+      routerVersion: 'v2',
+    });
+  });
+  });
 
   it('defaults missing sourceChain to Sepolia and supports the legacy RPC', () => {
     const legacy = new ConfigService({
@@ -121,7 +166,13 @@ describe('EVM to Stellar source chains', () => {
     );
   });
 
-  it('accepts only the five exact sourceChain values in bridge DTOs', async () => {
+  it('keeps testnet chains hardcoded (no env needed)', () => {
+    expect(
+      resolveEvmSourceChain(config, EvmSourceChain.BASE_SEPOLIA).routerAddress,
+    ).toBe('0xE71C29FeD584Ca10668b7f13fB1F3bE28bD8F639');
+  });
+
+  it('accepts only the exact sourceChain values in bridge DTOs', async () => {
     for (const sourceChain of Object.values(EvmSourceChain)) {
       const dto = Object.assign(new BridgeQuoteDto(), {
         sourceChain,

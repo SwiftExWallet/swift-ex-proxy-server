@@ -18,14 +18,25 @@ import {
 
 import {
   ROUTER_ABI,
+  ROUTER_V2_ABI,
   TOKEN_ABI,
   MESSAGE_TRANSMITTER_V2_ABI,
 } from './evm.constants';
 import {
   EvmSourceChain,
   EvmSourceChainConfig,
+  RouterVersion,
   resolveEvmSourceChain,
 } from './evm-source-chain';
+
+export interface BridgeCallParams {
+  amount: bigint;
+  forwarder: string;
+  hook: string;
+  maxFee: bigint;
+  finalityThreshold: number;
+  userMaxFeeBps: number;
+}
 
 interface EvmContext {
   config: EvmSourceChainConfig;
@@ -40,6 +51,7 @@ export class EvmService {
   private readonly contexts = new Map<EvmSourceChain, EvmContext>();
   readonly tokenInterface = new Interface(TOKEN_ABI);
   readonly routerInterface = new Interface(ROUTER_ABI);
+  readonly routerV2Interface = new Interface(ROUTER_V2_ABI);
   readonly transmitterInterface = new Interface(MESSAGE_TRANSMITTER_V2_ABI);
 
   constructor(private readonly config: ConfigService) {}
@@ -80,7 +92,11 @@ export class EvmService {
       config: source,
       provider,
       token: new Contract(source.usdcAddress, TOKEN_ABI, provider),
-      router: new Contract(source.routerAddress, ROUTER_ABI, provider),
+      router: new Contract(
+        source.routerAddress,
+        source.routerVersion === 'v2' ? ROUTER_V2_ABI : ROUTER_ABI,
+        provider,
+      ),
       transmitter: new Contract(
         source.messageTransmitterAddress,
         MESSAGE_TRANSMITTER_V2_ABI,
@@ -119,15 +135,33 @@ export class EvmService {
       sourceChain,
       from,
       source.routerAddress,
-      this.routerInterface.encodeFunctionData('bridgeToStellar', [
+      this.encodeBridge(source.routerVersion, {
         amount,
         forwarder,
         hook,
         maxFee,
         finalityThreshold,
         userMaxFeeBps,
-      ]),
+      }),
     );
+  }
+
+  encodeBridge(version: RouterVersion, p: BridgeCallParams): string {
+    const base = [
+      p.amount,
+      p.forwarder,
+      p.hook,
+      p.maxFee,
+      p.finalityThreshold,
+      p.userMaxFeeBps,
+    ];
+    return version === 'v2'
+      ? this.routerV2Interface.encodeFunctionData('bridgeToStellar', [
+          ...base,
+          false,
+          0n,
+        ])
+      : this.routerInterface.encodeFunctionData('bridgeToStellar', base);
   }
 
   private verify(
@@ -192,14 +226,7 @@ export class EvmService {
     sourceChain: EvmSourceChain,
     signedTx: string,
     from: string,
-    expected: {
-      amount: bigint;
-      forwarder: string;
-      hook: string;
-      maxFee: bigint;
-      finalityThreshold: number;
-      userMaxFeeBps: number;
-    },
+    expected: BridgeCallParams,
   ) {
     const source = resolveEvmSourceChain(this.config, sourceChain);
     return this.verify(
@@ -207,14 +234,7 @@ export class EvmService {
       signedTx,
       from,
       source.routerAddress,
-      this.routerInterface.encodeFunctionData('bridgeToStellar', [
-        expected.amount,
-        expected.forwarder,
-        expected.hook,
-        expected.maxFee,
-        expected.finalityThreshold,
-        expected.userMaxFeeBps,
-      ]),
+      this.encodeBridge(source.routerVersion, expected),
     );
   }
 
@@ -332,14 +352,7 @@ export class EvmService {
     sourceChain: EvmSourceChain,
     hash: string,
     from: string,
-    expected: {
-      amount: bigint;
-      forwarder: string;
-      hook: string;
-      maxFee: bigint;
-      finalityThreshold: number;
-      userMaxFeeBps: number;
-    },
+    expected: BridgeCallParams,
   ): Promise<boolean> {
     const source = resolveEvmSourceChain(this.config, sourceChain);
     const tx = await this.getContext(sourceChain).provider.getTransaction(hash);
@@ -349,21 +362,10 @@ export class EvmService {
     if (!tx.to || tx.to.toLowerCase() !== source.routerAddress.toLowerCase()) {
       return false;
     }
-    try {
-      const parsed = this.routerInterface.parseTransaction({ data: tx.data });
-      if (!parsed || parsed.name !== 'bridgeToStellar') return false;
-      const args = parsed.args;
-      return (
-        BigInt(args[0]) === expected.amount &&
-        String(args[1]).toLowerCase() === expected.forwarder.toLowerCase() &&
-        String(args[2]).toLowerCase() === expected.hook.toLowerCase() &&
-        BigInt(args[3]) === expected.maxFee &&
-        Number(args[4]) === expected.finalityThreshold &&
-        Number(args[5]) === expected.userMaxFeeBps
-      );
-    } catch {
-      return false;
-    }
+    return (
+      tx.data.toLowerCase() ===
+      this.encodeBridge(source.routerVersion, expected).toLowerCase()
+    );
   }
 
   onModuleDestroy() {
@@ -373,6 +375,12 @@ export class EvmService {
 
   async feeBps(sourceChain: EvmSourceChain): Promise<bigint> {
     return BigInt(await this.getContext(sourceChain).router.feeBps());
+  }
+
+  async minBridgeAmount(sourceChain: EvmSourceChain): Promise<bigint> {
+    const context = this.getContext(sourceChain);
+    if (context.config.routerVersion !== 'v2') return 0n;
+    return BigInt(await context.router.minBridgeAmount());
   }
 
   async balance(sourceChain: EvmSourceChain, address: string): Promise<bigint> {

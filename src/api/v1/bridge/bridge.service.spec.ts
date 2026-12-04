@@ -225,4 +225,76 @@ describe('BridgeService source-chain routing', () => {
       minimumReceived: 99734400n,
     });
   });
+
+  describe('Arbitrum mainnet (v2 router)', () => {
+    const PUBLIC = 'Public Global Stellar Network ; September 2015';
+    const TESTNET = 'Test SDF Network ; September 2015';
+    const arbitrum = (amount: string) => ({
+      ...request(EvmSourceChain.ARBITRUM),
+      amount,
+    });
+
+    const env = {
+      ARBITRUM_ROUTER_ADDRESS: '0xa96dbed64b4743f90781bfcd14dbb8f58f06ad20',
+      ARBITRUM_USDC_ADDRESS: '0xaf88d065e77c8cC2239327C5EDb3A432268e5831',
+      ARBITRUM_TOKEN_MESSENGER_V2_ADDRESS:
+        '0x28b5a0e9C621a5BadaA536219b3a228C8168cf5d',
+      ARBITRUM_MESSAGE_TRANSMITTER_V2_ADDRESS:
+        '0x81D40F21F12A8F0E3252Bccb954D722d4c464B64',
+    };
+
+    beforeEach(() => {
+      Object.assign(process.env, env);
+      (stellar as any).network = PUBLIC;
+      (evm as any).minBridgeAmount = jest.fn().mockResolvedValue(1_000_000n);
+      evm.feeBps.mockResolvedValue(30n);
+      evm.balance.mockResolvedValue(100_000_000n);
+    });
+    afterEach(() => {
+      delete (stellar as any).network;
+      for (const key of Object.keys(env)) delete process.env[key];
+    });
+
+    it('quotes with the v2 fee model (Circle fee paid out of protocol fee)', async () => {
+      await expect(service.quote(arbitrum('100'))).resolves.toMatchObject({
+        sourceChain: EvmSourceChain.ARBITRUM,
+        sourceChainId: 42161,
+        network: 'mainnet',
+        routerVersion: 'v2',
+        sourceRouterAddress: '0xA96DbEd64b4743f90781bFcd14dbb8f58f06aD20',
+        protocolFeeRaw: '300000',
+        maxFeeRaw: '12000',
+        minimumReceivedRaw: '99700000',
+      });
+      expect(circle.getBurnFee).toHaveBeenCalledWith(2000, 3);
+    });
+
+    it('asks approval for exactly the amount (v2 router pulls only amount)', async () => {
+      repository.create.mockImplementation(async (data) => ({
+        id: 'transfer',
+        direction: BridgeDirection.EVM_TO_STELLAR,
+        ...data,
+      }));
+      await service.create(arbitrum('100'));
+      expect(evm.prepareApproval).toHaveBeenCalledWith(
+        EvmSourceChain.ARBITRUM,
+        evmAddress,
+        100_000_000n,
+      );
+    });
+
+    it('refuses a mainnet chain when the instance is configured for Stellar testnet', async () => {
+      (stellar as any).network = TESTNET;
+      await expect(service.quote(arbitrum('100'))).rejects.toThrow(
+        /mainnet chain; this bridge is configured for Stellar testnet/,
+      );
+      expect(evm.balance).not.toHaveBeenCalled();
+    });
+
+    it('refuses testnet chains when the instance is configured for Stellar mainnet', async () => {
+      await expect(
+        service.quote(request(EvmSourceChain.BASE_SEPOLIA)),
+      ).rejects.toThrow(/testnet chain; this bridge is configured for Stellar mainnet/);
+    });
+  });
 });

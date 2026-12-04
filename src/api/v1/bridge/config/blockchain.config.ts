@@ -20,6 +20,7 @@ export default registerAs('blockchain', () => ({
       avalanche_fuji: {
         rpcUrl: process.env.PROVIDER_RPC_AVAX_1,
       },
+      arbitrum: { rpcUrl: process.env.PROVIDER_RPC_ARB_1 },
     },
   },
   circle: {
@@ -30,7 +31,7 @@ export default registerAs('blockchain', () => ({
   stellar: {
     network: process.env.STELLAR_NETWORK,
     horizonUrl: process.env.STELLAR_HORIZON_URL,
-    rpcUrl: process.env.STELLAR_RPC_URL,
+    rpcUrl: process.env.PROVIDER_RPC_SRB,
     forwarderAddress: process.env.STELLAR_FORWARDER_ADDRESS,
     usdcIssuer: process.env.STELLAR_USDC_ISSUER,
     tokenMessengerAddress: process.env.STELLAR_TOKEN_MESSENGER_V2_ADDRESS,

@@ -7,6 +7,7 @@ import {
   Matches,
   IsNumber,
 } from 'class-validator';
+import { Transform } from 'class-transformer';
 import {} from '../schema/swapOrder.schema';
 import { SwapNetwork, swapProvider } from '../../common/enums/chain.enum';
 import {
@@ -15,6 +16,20 @@ import {
 } from '../../common/enums/order.enum';
 import { ValidWalletType } from '../../common/enums/wallet-type.enum';
 import { PaginationDto } from './pagination.dto';
+
+const SWAP_NETWORK_ALIASES: Record<string, SwapNetwork> = {
+  BNB: SwapNetwork.BSC,
+  AVA: SwapNetwork.AVAX,
+  BAS: SwapNetwork.BASE,
+  OP: SwapNetwork.OPT,
+  STELLAR: SwapNetwork.STR,
+};
+
+const normalizeSwapNetwork = ({ value }: { value: unknown }): unknown => {
+  if (typeof value !== 'string') return value;
+  const upper = value.trim().toUpperCase();
+  return SWAP_NETWORK_ALIASES[upper] ?? upper;
+};
 
 export class StoreSwapOrderDto {
   @ValidateIf(
@@ -42,11 +57,13 @@ export class StoreSwapOrderDto {
   @IsOptional()
   walletAddress: string;
 
+  @Transform(normalizeSwapNetwork)
   @IsString()
   @IsNotEmpty()
   @IsEnum(SwapNetwork)
   fromChain: SwapNetwork;
 
+  @Transform(normalizeSwapNetwork)
   @IsString()
   @IsNotEmpty()
   @IsEnum(SwapNetwork)
@@ -87,6 +104,10 @@ export class StoreSwapOrderDto {
   @IsNumber()
   @IsOptional()
   usdValue?: number;
+
+  @IsString()
+  @IsOptional()
+  depositAddress?: string;
 }
 
 export class MultiChainWalletAddressDto {

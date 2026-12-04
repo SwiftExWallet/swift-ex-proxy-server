@@ -1,5 +1,9 @@
-import { BadRequestException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { getAddress } from 'ethers';
 
 export enum EvmSourceChain {
   SEPOLIA = 'sepolia',
@@ -7,7 +11,13 @@ export enum EvmSourceChain {
   BASE_SEPOLIA = 'base_sepolia',
   OPTIMISM_SEPOLIA = 'optimism_sepolia',
   AVALANCHE_FUJI = 'avalanche_fuji',
+  // Mainnet
+  ARBITRUM = 'arbitrum',
 }
+
+export type BridgeNetwork = 'testnet' | 'mainnet';
+
+export type RouterVersion = 'v1' | 'v2';
 
 export interface EvmSourceChainConfig {
   key: EvmSourceChain;
@@ -19,6 +29,8 @@ export interface EvmSourceChainConfig {
   tokenMessengerAddress: string;
   messageTransmitterAddress: string;
   supportsFastTransfer: boolean;
+  network: BridgeNetwork;
+  routerVersion: RouterVersion;
 }
 
 export type EvmSourceChainDescriptor = Omit<EvmSourceChainConfig, 'rpcUrl'>;
@@ -33,17 +45,52 @@ const source = (
   usdcAddress: string,
   routerAddress: string,
   supportsFastTransfer: boolean,
+  network: BridgeNetwork = 'testnet',
+  routerVersion: RouterVersion = 'v1',
+  tokenMessengerAddress = TOKEN_MESSENGER_V2,
+  messageTransmitterAddress = MESSAGE_TRANSMITTER_V2,
 ): StaticSourceConfig => ({
   chainId,
   circleDomain,
   usdcAddress,
   routerAddress,
-  tokenMessengerAddress: TOKEN_MESSENGER_V2,
-  messageTransmitterAddress: MESSAGE_TRANSMITTER_V2,
+  tokenMessengerAddress,
+  messageTransmitterAddress,
   supportsFastTransfer,
+  network,
+  routerVersion,
 });
 
-const EVM_SOURCE_CONFIGS: Record<EvmSourceChain, StaticSourceConfig> = {
+function envAddress(name: string): string {
+  const value = process.env[name]?.trim();
+  try {
+    if (!value) throw new Error('missing');
+    return getAddress(value);
+  } catch {
+    throw new ServiceUnavailableException(
+      `Bridge configuration missing or invalid: ${name}`,
+    );
+  }
+}
+
+const ENV_SOURCE_CONFIGS: Partial<
+  Record<EvmSourceChain, () => StaticSourceConfig>
+> = {
+  [EvmSourceChain.ARBITRUM]: () =>
+    source(
+      42161,
+      3,
+      envAddress('ARBITRUM_USDC_ADDRESS'),
+      envAddress('ARBITRUM_ROUTER_ADDRESS'),
+      true,
+      'mainnet',
+      'v2',
+      envAddress('ARBITRUM_TOKEN_MESSENGER_V2_ADDRESS'),
+      envAddress('ARBITRUM_MESSAGE_TRANSMITTER_V2_ADDRESS'),
+    ),
+};
+
+const EVM_SOURCE_CONFIGS: Partial<Record<EvmSourceChain, StaticSourceConfig>> = {
   [EvmSourceChain.SEPOLIA]: source(
     11155111,
     0,
@@ -102,7 +149,7 @@ export function resolveEvmSourceChain(
 export function getEvmSourceChainDescriptor(
   sourceChain: EvmSourceChain = EvmSourceChain.SEPOLIA,
 ): EvmSourceChainDescriptor {
-  const descriptor = EVM_SOURCE_CONFIGS[sourceChain];
+  const descriptor = EVM_SOURCE_CONFIGS[sourceChain] ?? ENV_SOURCE_CONFIGS[sourceChain]?.();
   if (!descriptor) {
     throw new BadRequestException('Unsupported EVM bridge source chain');
   }

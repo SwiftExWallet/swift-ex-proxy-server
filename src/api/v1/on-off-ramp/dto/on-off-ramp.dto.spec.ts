@@ -59,6 +59,23 @@ describe('On/off-ramp DTOs', () => {
     ).not.toHaveLength(0);
   });
 
+  it('accepts a numeric Alchemy sell cryptoAmount and turns it into a string', () => {
+    const dto = plainToInstance(OnOffRampOrderPayloadDto, {
+      provider: OnOffRampProvider.ALCHEMY,
+      side: 'sell',
+      cryptoAmount: 12.5,
+      fiat: 'USD',
+      crypto: 'USDT',
+      network: 'ETH',
+      country: 'US',
+    });
+
+    expect(
+      validateSync(dto, { whitelist: true, forbidNonWhitelisted: true }),
+    ).toHaveLength(0);
+    expect(dto.cryptoAmount).toBe('12.5');
+  });
+
   it('rejects Alchemy assets queries', () => {
     expect(
       validate(OnOffRampAssetsQueryDto, {

@@ -218,3 +218,27 @@ describe('Bridge EVM signing and source routing', () => {
     (service as any).contexts.clear();
   });
 });
+
+describe('EvmService router versions', () => {
+  const service = new EvmService(new ConfigService({}));
+  const params = {
+    amount: 100_000_000n,
+    forwarder: '0x72bd20ff2f8281801bb05b7c29179026933256fabafeb13e94efd8ddbcfcf291',
+    hook: '0x1234',
+    maxFee: 12_000n,
+    finalityThreshold: 2000,
+    userMaxFeeBps: 30,
+  };
+
+  it('encodes the legacy 6-arg bridgeToStellar for v1 routers', () => {
+    expect(service.encodeBridge('v1', params).slice(0, 10)).toBe('0x6c8cdbde');
+  });
+
+  it('encodes the 8-arg bridgeToStellar (no wallet activation, zero flat fee) for v2 routers', () => {
+    const data = service.encodeBridge('v2', params);
+    expect(data.slice(0, 10)).toBe('0xa0ddfbf3');
+    const args = service.routerV2Interface.decodeFunctionData('bridgeToStellar', data);
+    expect(args[6]).toBe(false);
+    expect(args[7]).toBe(0n);
+  });
+});
