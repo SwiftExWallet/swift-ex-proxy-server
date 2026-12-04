@@ -19,6 +19,10 @@ export class CreateBridgeDto {
   direction?: BridgeDirection;
 
   @IsOptional()
+  @IsEnum(EvmSourceChain)
+  destinationChain?: EvmSourceChain;
+
+  @IsOptional()
   @IsString()
   @Matches(/^[A-Za-z0-9:_-]{8,128}$/)
   idempotencyKey?: string;

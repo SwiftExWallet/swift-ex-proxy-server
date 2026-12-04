@@ -75,6 +75,7 @@ export function resolveWalletChain(
   if (
     normalized === 'xlm' ||
     normalized === 'stellar' ||
+    normalized === 'str' ||
     normalized === 'srb'
   ) {
     return SupportedWalletChain.xlm;
@@ -96,7 +97,7 @@ export function walletContainsAddress(
   );
 }
 
-function getWalletAddressValues(wallet: Wallet): string[] {
+export function getWalletAddressValues(wallet: Wallet): string[] {
   const addresses = getWalletAddressEntries(wallet);
   const values: string[] = [];
 

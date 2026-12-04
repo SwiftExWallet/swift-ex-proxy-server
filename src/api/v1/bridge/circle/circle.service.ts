@@ -10,6 +10,8 @@ import { normalizeStellarHash, validateAttestation } from './cctp-message';
 export interface CircleAttestation {
   message: string;
   attestation: string;
+  forwardState?: string;
+  forwardTxHash?: string;
 }
 const isHex = (value: unknown): value is string =>
   typeof value === 'string' && /^0x(?:[a-fA-F0-9]{2})+$/.test(value);
@@ -42,7 +44,39 @@ export class CircleService {
     if (Number(result.cctpVersion) !== 2 || !isHex(result.message))
       throw new BadGatewayException('Expected CCTP V2 message');
     validateAttestation(result.attestation);
-    return { message: result.message, attestation: result.attestation };
+    return {
+      message: result.message,
+      attestation: result.attestation,
+      ...(typeof result.forwardState === 'string'
+        ? { forwardState: result.forwardState }
+        : {}),
+      ...(typeof result.forwardTxHash === 'string' &&
+      /^0x[0-9a-fA-F]{64}$/.test(result.forwardTxHash)
+        ? { forwardTxHash: result.forwardTxHash }
+        : {}),
+    };
+  }
+
+  async getStellarForwardFee(destinationDomain: number): Promise<bigint> {
+    const response = await this.request(
+      `/v2/burn/USDC/fees/27/${destinationDomain}?forward=true`,
+    );
+    if (!response.ok)
+      throw new BadGatewayException('Unable to obtain Circle forwarding fee');
+    const rows = await this.json(response);
+    const row = Array.isArray(rows)
+      ? rows.find((item) => Number(item?.finalityThreshold) === 1000)
+      : undefined;
+    if (!row || Number(row.minimumFee) !== 0) {
+      throw new BadGatewayException(
+        'Circle charges a burn fee from Stellar; forwarded bridge is unavailable',
+      );
+    }
+    const med = String(row.forwardFee?.med ?? '');
+    if (!/^\d+$/.test(med) || BigInt(med) <= 0n || BigInt(med) > 10_000_000n) {
+      throw new BadGatewayException('Invalid Circle forwarding fee');
+    }
+    return BigInt(med);
   }
 
   async getStellarBurnFee(): Promise<string> {

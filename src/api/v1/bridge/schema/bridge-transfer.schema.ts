@@ -49,6 +49,18 @@ export const BridgeTransferSchema = new Schema<BridgeTransfer>(
     destinationMessageTransmitter: { type: String, default: null },
     sourceUsdcAddress: { type: String, default: null },
     destinationUsdcAddress: { type: String, default: null },
+    destinationChain: {
+      type: String,
+      enum: [...Object.values(EvmSourceChain), null],
+      default: null,
+    },
+    forwarded: { type: Boolean, default: null },
+    forwardFeeRaw: { type: String, default: null },
+    stellarRouterAddress: { type: String, default: null },
+    forwardState: { type: String, default: null },
+    deviceId: { type: Schema.Types.ObjectId, default: null },
+    deviceFcmToken: { type: String, default: null, select: false },
+    notifiedAt: { type: Date, default: null },
     activeStellarKey: { type: String },
     revision: { type: Number, required: true, default: 0 },
     leaseOwner: { type: String, default: null, select: false },
@@ -59,6 +71,7 @@ export const BridgeTransferSchema = new Schema<BridgeTransfer>(
 );
 
 BridgeTransferSchema.index({ evmAddress: 1, createdAt: -1 });
+BridgeTransferSchema.index({ stellarAddress: 1, createdAt: -1 });
 BridgeTransferSchema.index(
   { stellarAddress: 1, idempotencyKey: 1 },
   {

@@ -1,7 +1,12 @@
+import { Type } from 'class-transformer';
 import {
+  IsInt,
   IsNotEmpty,
+  IsOptional,
   IsString,
   Matches,
+  Max,
+  Min,
 } from 'class-validator';
 
 export class SoroswapQuoteDto {
@@ -16,6 +21,13 @@ export class SoroswapQuoteDto {
   @IsString()
   @Matches(/^\d+(\.\d+)?$/)
   amount: string;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(500)
+  slippageBps?: number;
 }
 
 export class BroadcastSoroswapDto {

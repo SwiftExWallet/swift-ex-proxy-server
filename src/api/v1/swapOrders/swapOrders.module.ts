@@ -20,6 +20,7 @@ import { ExhaustedOrderRepository } from './exhaustedOrder.repository';
 import { ExhaustedOrderService } from './exhaustedOrder.service';
 import { TxReceiptStatusService } from '../crons/txReceiptStatus.service';
 import { EvmTxExhaustedReconcilerService } from '../crons/evmTxExhaustedReconciler.service';
+import { BridgeModule } from '../bridge/bridge.module';
 
 @Module({
   imports: [
@@ -29,6 +30,7 @@ import { EvmTxExhaustedReconcilerService } from '../crons/evmTxExhaustedReconcil
     ]),
     WalletModule,
     PortfolioModule,
+    BridgeModule,
   ],
   providers: [
     SwapOrderService,

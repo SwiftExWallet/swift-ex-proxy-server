@@ -261,7 +261,20 @@ export class BridgeService {
     };
   }
 
-  async create(dto: CreateBridgeDto): Promise<BridgeTransfer> {
+  async create(dto: CreateBridgeDto, device?: any): Promise<BridgeTransfer> {
+    const transfer = await this.createTransfer(dto);
+    if (device?._id || device?.fcmToken) {
+      await this.bridgeRepository
+        .attachDevice(transfer.id, {
+          deviceId: device._id,
+          fcmToken: device.fcmToken,
+        })
+        .catch(() => undefined); // never block the bridge on device bookkeeping
+    }
+    return transfer;
+  }
+
+  private async createTransfer(dto: CreateBridgeDto): Promise<BridgeTransfer> {
     if (dto.direction === BridgeDirection.STELLAR_TO_EVM) {
       this.assertReverseSource(dto.sourceChain);
       return this.stellarToEvm.create(dto);

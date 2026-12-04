@@ -14,6 +14,7 @@ import {
   Transaction,
   TransactionLike,
   FetchRequest,
+  id,
 } from 'ethers';
 
 import {
@@ -238,16 +239,44 @@ export class EvmService {
     );
   }
 
-  async isMessageReceived(nonce: string): Promise<boolean> {
-    return BigInt(await this.sepolia.transmitter.usedNonces(nonce)) !== 0n;
+  async isMessageReceived(
+    nonce: string,
+    chain: EvmSourceChain = EvmSourceChain.SEPOLIA,
+  ): Promise<boolean> {
+    return (
+      BigInt(await this.getContext(chain).transmitter.usedNonces(nonce)) !== 0n
+    );
+  }
+
+  async findMessageReceivedTx(
+    nonce: string,
+    chain: EvmSourceChain,
+    lookbackBlocks = 20_000,
+  ): Promise<string | null> {
+    const context = this.getContext(chain);
+    const latest = await context.provider.getBlockNumber();
+    const logs = await context.provider.getLogs({
+      address: context.config.messageTransmitterAddress,
+      topics: [
+        id('MessageReceived(address,uint32,bytes32,bytes32,uint32,bytes)'),
+        null,
+        nonce,
+      ],
+      fromBlock: Math.max(0, latest - lookbackBlocks),
+      toBlock: latest,
+    });
+    return logs.length ? logs[logs.length - 1].transactionHash : null;
   }
 
   async simulateMint(
     from: string,
     message: string,
     attestation: string,
+    chain: EvmSourceChain = EvmSourceChain.SEPOLIA,
   ): Promise<void> {
-    const result = await this.sepolia.transmitter.receiveMessage.staticCall(
+    const result = await this.getContext(
+      chain,
+    ).transmitter.receiveMessage.staticCall(
       message,
       attestation,
       {
@@ -263,13 +292,14 @@ export class EvmService {
     message: string,
     attestation: string,
     nonce: string,
+    chain: EvmSourceChain = EvmSourceChain.SEPOLIA,
   ) {
-    if (await this.isMessageReceived(nonce)) return null;
-    await this.simulateMint(from, message, attestation);
+    if (await this.isMessageReceived(nonce, chain)) return null;
+    await this.simulateMint(from, message, attestation, chain);
     return this.buildTransaction(
-      EvmSourceChain.SEPOLIA,
+      chain,
       from,
-      this.messageTransmitterAddress,
+      getAddress(resolveEvmSourceChain(this.config, chain).messageTransmitterAddress),
       this.transmitterInterface.encodeFunctionData('receiveMessage', [
         message,
         attestation,
@@ -292,12 +322,13 @@ export class EvmService {
       to: string;
       data: string;
     },
+    chain: EvmSourceChain = EvmSourceChain.SEPOLIA,
   ): Transaction {
     const tx = this.verify(
-      EvmSourceChain.SEPOLIA,
+      chain,
       signedTx,
       from,
-      this.messageTransmitterAddress,
+      getAddress(resolveEvmSourceChain(this.config, chain).messageTransmitterAddress),
       this.transmitterInterface.encodeFunctionData('receiveMessage', [
         message,
         attestation,

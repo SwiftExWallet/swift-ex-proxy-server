@@ -7,6 +7,10 @@ export function normalizeStellarHash(hash: string): string {
   return clean;
 }
 
+export const CCTP_FORWARD_HOOK = `0x${Buffer.from('cctp-forward', 'utf8')
+  .toString('hex')
+  .padEnd(64, '0')}`;
+
 export interface ExpectedBurn {
   destinationDomain: number;
   sender: string;
@@ -16,6 +20,9 @@ export interface ExpectedBurn {
   messageSender: string;
   amount: bigint;
   maxFee: bigint;
+  minFinality?: number;
+  hookData?: string;
+  depositor?: string;
 }
 
 export function validateBurnMessage(
@@ -26,7 +33,12 @@ export function validateBurnMessage(
   const requireField = (ok: boolean, field: string) => {
     if (!ok) throw new BadRequestException(`Invalid CCTP ${field}`);
   };
-  requireField(/^0x[0-9a-fA-F]{752}$/.test(message), 'message length/encoding');
+  const hook = (expected.hookData ?? '0x').slice(2).toLowerCase();
+  const minFinality = expected.minFinality ?? 2000;
+  requireField(
+    new RegExp(`^0x[0-9a-fA-F]{${752 + hook.length}}$`).test(message),
+    'message length/encoding',
+  );
   const bytes = Buffer.from(message.slice(2), 'hex');
   const hex = (offset: number) =>
     '0x' + bytes.subarray(offset, offset + 32).toString('hex');
@@ -50,11 +62,15 @@ export function validateBurnMessage(
     requireField(hex(offset) === expected[field].toLowerCase(), field);
   }
   requireField(uint(108) === 0n, 'destination caller');
-  requireField(bytes.readUInt32BE(140) === 2000, 'minimum finality');
+  requireField(bytes.readUInt32BE(140) === minFinality, 'minimum finality');
+  const executed = bytes.readUInt32BE(144);
   requireField(
-    bytes.readUInt32BE(144) === (attested ? 2000 : 0),
+    attested
+      ? executed === 2000 || (minFinality < 2000 && executed >= minFinality)
+      : executed === 0,
     'executed finality',
   );
+  requireField(bytes.subarray(376).toString('hex') === hook, 'hook data');
   requireField(attested ? uint(12) !== 0n : uint(12) === 0n, 'nonce');
   requireField(uint(216) === expected.amount && expected.amount > 0n, 'amount');
   requireField(

@@ -11,12 +11,16 @@ import { EvmService } from './evm/evm.service';
 import { StellarService } from './stellar/stellar.service';
 import { CircleService } from './circle/circle.service';
 import { StellarToEvmService } from './stellar-to-evm.service';
+import { BridgeNotifierService } from './bridge-notifier.service';
+import { PortfolioModule } from '../portfolio/portfolio.module';
+import { FirebaseNotificationService } from '../notification/firebase/notification.service';
 
 @Module({
   imports: [
     MongooseModule.forFeature([
       { name: BRIDGE_TRANSFER_MODEL, schema: BridgeTransferSchema },
     ]),
+    PortfolioModule,
   ],
   controllers: [BridgeController],
 
@@ -27,7 +31,9 @@ import { StellarToEvmService } from './stellar-to-evm.service';
     StellarService,
     CircleService,
     StellarToEvmService,
+    FirebaseNotificationService,
+    BridgeNotifierService,
   ],
-  exports: [BridgeService],
+  exports: [BridgeService, BridgeRepository],
 })
 export class BridgeModule {}

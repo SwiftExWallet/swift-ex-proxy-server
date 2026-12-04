@@ -27,7 +27,7 @@ export class BridgeController {
   @Post()
   start(@Req() req: any, @Body() body: CreateBridgeDto) {
     this.assertSourceWallet(req, body);
-    return this.bridge.create(body);
+    return this.bridge.create(body, req.device);
   }
 
   @Post(':id/evm-signature')

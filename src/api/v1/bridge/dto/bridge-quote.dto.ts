@@ -17,6 +17,10 @@ export class BridgeQuoteDto {
   @IsOptional()
   @IsEnum(BridgeDirection)
   direction?: BridgeDirection;
+
+  @IsOptional()
+  @IsEnum(EvmSourceChain)
+  destinationChain?: EvmSourceChain;
   @IsString()
   @IsNotEmpty()
   evmAddress: string;

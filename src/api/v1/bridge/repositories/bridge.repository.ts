@@ -38,6 +38,10 @@ export interface CreateBridgeTransferData {
   destinationMessageTransmitter?: string | null;
   sourceUsdcAddress?: string | null;
   destinationUsdcAddress?: string | null;
+  destinationChain?: EvmSourceChain | null;
+  forwarded?: boolean | null;
+  forwardFeeRaw?: string | null;
+  stellarRouterAddress?: string | null;
   activeStellarKey?: string | null;
 }
 
@@ -59,16 +63,63 @@ export interface UpdateBridgeTransferData {
   activeStellarKey?: string | null;
   leaseOwner?: string | null;
   leaseExpiresAt?: Date | null;
+  forwardState?: string | null;
 
   error?: string | null;
 }
 
+export type BridgeFinalListener = (transfer: BridgeTransfer) => void;
+
+const FINAL_STATUSES = [BridgeStatus.COMPLETED, BridgeStatus.FAILED];
+
 @Injectable()
 export class BridgeRepository {
+  private readonly finalListeners: BridgeFinalListener[] = [];
+
   constructor(
     @InjectModel(BRIDGE_TRANSFER_MODEL)
     private readonly model: Model<BridgeTransfer>,
   ) {}
+
+  onFinalStatus(listener: BridgeFinalListener): void {
+    this.finalListeners.push(listener);
+  }
+
+  private emitIfFinal<T extends BridgeTransfer | null>(transfer: T): T {
+    if (transfer && FINAL_STATUSES.includes(transfer.status)) {
+      for (const listener of this.finalListeners) {
+        try {
+          listener(transfer);
+        } catch {
+          // listeners handle their own errors; never fail the write path
+        }
+      }
+    }
+    return transfer;
+  }
+
+  async attachDevice(
+    id: string,
+    device: { deviceId?: unknown; fcmToken?: string | null },
+  ): Promise<void> {
+    const set: Record<string, unknown> = {};
+    if (device.deviceId) set.deviceId = device.deviceId;
+    if (device.fcmToken) set.deviceFcmToken = device.fcmToken;
+    if (!Object.keys(set).length) return;
+    await this.model.updateOne({ id, deviceId: null }, { $set: set }).exec();
+  }
+
+  async claimFinalNotification(id: string): Promise<BridgeTransfer | null> {
+    return this.model
+      .findOneAndUpdate(
+        { id, status: { $in: FINAL_STATUSES }, notifiedAt: null },
+        { $set: { notifiedAt: new Date() } },
+        { new: true },
+      )
+      .select('+deviceFcmToken -_id -__v')
+      .lean()
+      .exec();
+  }
 
   async create(data: CreateBridgeTransferData): Promise<BridgeTransfer> {
     const document = await this.model.create({
@@ -129,7 +180,34 @@ export class BridgeRepository {
     if (!transfer) {
       throw new NotFoundException('Bridge transfer not found.');
     }
-    return transfer;
+    return this.emitIfFinal(transfer);
+  }
+
+  async findByWalletAddresses(
+    addresses: { evm: string[]; stellar: string[] },
+    page: number,
+    limit: number,
+  ): Promise<{ data: BridgeTransfer[]; total: number }> {
+    const or: Record<string, unknown>[] = [];
+    if (addresses.evm.length) or.push({ evmAddress: { $in: addresses.evm } });
+    if (addresses.stellar.length)
+      or.push({ stellarAddress: { $in: addresses.stellar } });
+    if (!or.length) return { data: [], total: 0 };
+    const filter = { $or: or };
+    const [total, data] = await Promise.all([
+      this.model.countDocuments(filter).exec(),
+      this.model
+        .find(filter)
+        .select(
+          '-_id -__v -message -attestation -stellarUnsignedXdr -evmUnsignedTx -activeStellarKey -idempotencyKey -deviceId -notifiedAt',
+        )
+        .sort({ createdAt: -1 })
+        .skip((page - 1) * limit)
+        .limit(limit)
+        .lean()
+        .exec(),
+    ]);
+    return { data: data as BridgeTransfer[], total };
   }
 
   async findActiveByEvmAddress(
@@ -196,7 +274,7 @@ export class BridgeRepository {
       .exec();
     if (!transfer)
       throw new ConflictException('Bridge transfer lease expired.');
-    return transfer;
+    return this.emitIfFinal(transfer);
   }
 
   async releaseLease(id: string, owner: string): Promise<void> {
@@ -225,7 +303,7 @@ export class BridgeRepository {
     const saved = await selected.lean().exec();
     if (!saved)
       throw new ConflictException('Bridge transfer was updated concurrently.');
-    return saved;
+    return this.emitIfFinal(saved);
   }
 
   async findRecoverable(limit = 25): Promise<BridgeTransfer[]> {

@@ -87,6 +87,16 @@ export interface BridgeTransfer {
   sourceUsdcAddress?: string | null;
   destinationUsdcAddress?: string | null;
 
+  destinationChain?: EvmSourceChain | null;
+  forwarded?: boolean | null;
+  forwardFeeRaw?: string | null;
+  stellarRouterAddress?: string | null;
+  forwardState?: string | null;
+
+  deviceId?: unknown;
+  deviceFcmToken?: string | null;
+  notifiedAt?: Date | null;
+
   activeStellarKey?: string | null;
   revision?: number;
   leaseOwner?: string | null;

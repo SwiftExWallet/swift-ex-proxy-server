@@ -3,6 +3,7 @@ import { Keypair, StrKey } from '@stellar/stellar-sdk';
 import { StellarToEvmService } from './stellar-to-evm.service';
 import { BridgeDirection } from './types/bridge-direction.type';
 import { BridgeStatus } from './types/bridge-status.type';
+import { CCTP_FORWARD_HOOK } from './circle/cctp-message';
 
 const stellarAddress = Keypair.fromRawEd25519Seed(
   Buffer.alloc(32, 7),
@@ -232,5 +233,220 @@ describe('StellarToEvmService recovery', () => {
         fast: false,
       }),
     ).rejects.toBeInstanceOf(ConflictException);
+  });
+});
+
+describe('StellarToEvmService forwarded (mainnet router) flow', () => {
+  const PUBLIC = 'Public Global Stellar Network ; September 2015';
+  const router = StrKey.encodeContract(Buffer.alloc(32, 5));
+  const env = {
+    ARBITRUM_ROUTER_ADDRESS: '0xa96dbed64b4743f90781bfcd14dbb8f58f06ad20',
+    ARBITRUM_USDC_ADDRESS: '0xaf88d065e77c8cC2239327C5EDb3A432268e5831',
+    ARBITRUM_TOKEN_MESSENGER_V2_ADDRESS:
+      '0x28b5a0e9C621a5BadaA536219b3a228C8168cf5d',
+    ARBITRUM_MESSAGE_TRANSMITTER_V2_ADDRESS:
+      '0x81D40F21F12A8F0E3252Bccb954D722d4c464B64',
+  };
+  let current: any;
+  let repository: any;
+  let stellar: any;
+  let evm: any;
+  let circle: any;
+  let service: StellarToEvmService;
+
+  function forwardedMessage(expected: any): string {
+    const b = Buffer.from(message(expected).slice(2), 'hex');
+    b.writeUInt32BE(1000, 140);
+    return '0x' + b.toString('hex') + CCTP_FORWARD_HOOK.slice(2);
+  }
+
+  beforeEach(() => {
+    Object.assign(process.env, env);
+    current = null;
+    repository = {
+      get: jest.fn(() => Promise.resolve(structuredClone(current))),
+      create: jest.fn((data) => {
+        current = { id: 'fwd', createdAt: new Date(), updatedAt: new Date(), ...data };
+        return Promise.resolve(structuredClone(current));
+      }),
+      acquireLease: jest.fn((_id, owner) =>
+        Promise.resolve({ ...structuredClone(current), leaseOwner: owner }),
+      ),
+      releaseLease: jest.fn().mockResolvedValue(undefined),
+      updateLeased: jest.fn((_id, _owner, patch) => {
+        current = { ...current, ...patch };
+        return Promise.resolve(structuredClone(current));
+      }),
+      findByIdempotencyKey: jest.fn().mockResolvedValue(null),
+    };
+    stellar = {
+      network: PUBLIC,
+      validateAddress: jest.fn(),
+      balanceRaw: jest.fn().mockResolvedValue(1_000_000_000n), // 100 USDC (7 dp)
+      routerQuote: jest.fn().mockResolvedValue({
+        fee: 300_000n, // 0.03 USDC of 10 USDC at 30 bps (7 dp)
+        net: 99_700_000n,
+        feeBps: 30,
+        minAmount: 10_000_000n,
+      }),
+      buildRouterForwardedBurnTransaction: jest.fn().mockResolvedValue('burn-xdr'),
+      buildApprovalTransaction: jest.fn(),
+      swiftExRouterAddress: router,
+      tokenMessengerAddress: tokenMessenger,
+      messageTransmitterAddress: messageTransmitter,
+      usdcContractAddress: usdc,
+      getTransaction: jest.fn(),
+      verifyBurnEvents: jest.fn(),
+    };
+    evm = {
+      isMessageReceived: jest.fn().mockResolvedValue(false),
+      prepareMint: jest.fn(),
+    };
+    circle = {
+      getStellarForwardFee: jest.fn().mockResolvedValue(66_514n),
+      getStellarAttestation: jest.fn(),
+    };
+    service = new StellarToEvmService(repository, stellar, evm, circle);
+  });
+  afterEach(() => {
+    for (const key of Object.keys(env)) delete process.env[key];
+  });
+
+  const request = (amount = '10') => ({
+    direction: BridgeDirection.STELLAR_TO_EVM,
+    evmAddress,
+    stellarAddress,
+    amount,
+    fast: false,
+    idempotencyKey: 'mobile-key-1234',
+  });
+
+  it('quotes from the router split and Circle forwarding fee, defaulting to Arbitrum', async () => {
+    await expect(service.quote(request() as any)).resolves.toMatchObject({
+      destinationChain: 'arbitrum',
+      destinationChainId: 42161,
+      forwarded: true,
+      feeBps: '30',
+      protocolFeeRaw: '30000',
+      netAmountRaw: '9970000',
+      maxFeeRaw: '0',
+      forwardFeeRaw: '66514',
+      minimumReceivedRaw: '9903486',
+    });
+    expect(stellar.routerQuote).toHaveBeenCalledWith(stellarAddress, 100_000_000n);
+    expect(circle.getStellarForwardFee).toHaveBeenCalledWith(3);
+  });
+
+  it('rejects amounts below the router minimum or eaten by the forwarding fee', async () => {
+    await expect(service.quote(request('0.5') as any)).rejects.toThrow(
+      /Minimum bridge amount is 1.0 USDC/,
+    );
+    circle.getStellarForwardFee.mockResolvedValue(9_970_000n);
+    await expect(service.quote(request() as any)).rejects.toThrow(
+      /forwarding fee/,
+    );
+  });
+
+  it('refuses a testnet destination on a mainnet-configured instance', async () => {
+    await expect(
+      service.quote({ ...request(), destinationChain: 'sepolia' } as any),
+    ).rejects.toThrow(/testnet chain; this bridge is configured for Stellar mainnet/);
+  });
+
+  it('creates a single-signature router burn (no approval) with the forwarded route snapshot', async () => {
+    const transfer = await service.create(request() as any);
+    expect(stellar.buildApprovalTransaction).not.toHaveBeenCalled();
+    expect(stellar.buildRouterForwardedBurnTransaction).toHaveBeenCalledWith(
+      stellarAddress,
+      evmAddress,
+      100_000_000n,
+      3,
+      30,
+      665_140n,
+    );
+    expect(transfer).toMatchObject({
+      status: BridgeStatus.BURN_SIGNATURE_REQUIRED,
+      signingRequest: { type: 'STELLAR', purpose: 'BURN', xdr: 'burn-xdr' },
+      forwarded: true,
+      destinationChain: 'arbitrum',
+      destinationDomain: 3,
+      stellarRouterAddress: router,
+      destinationTokenMessenger: env.ARBITRUM_TOKEN_MESSENGER_V2_ADDRESS,
+      destinationMessageTransmitter: env.ARBITRUM_MESSAGE_TRANSMITTER_V2_ADDRESS,
+    });
+  });
+
+  it('expects the router as depositor/message sender with the forward hook', async () => {
+    await service.create(request() as any);
+    const expected = (service as any).expectedBurn(current);
+    expect(expected).toMatchObject({
+      destinationDomain: 3,
+      amount: 9_970_000n,
+      maxFee: 66_514n,
+      minFinality: 1000,
+      hookData: CCTP_FORWARD_HOOK,
+      depositor: router,
+      messageSender: '0x' + '05'.repeat(32),
+    });
+  });
+
+  it('after attestation waits for Circle, then completes once the nonce is used on Arbitrum', async () => {
+    await service.create(request() as any);
+    current.status = BridgeStatus.ATTESTATION_PENDING;
+    current.sourceTxHash = 'ab'.repeat(32);
+    const expected = (service as any).expectedBurn(current);
+    const attested = {
+      message: forwardedMessage(expected),
+      attestation: '0x' + '11'.repeat(65),
+      forwardState: 'PENDING',
+    };
+    circle.getStellarAttestation.mockResolvedValue(attested);
+    await expect(service.status('fwd')).resolves.toMatchObject({
+      status: BridgeStatus.DESTINATION_PENDING,
+      forwardState: 'PENDING',
+    });
+    expect(evm.prepareMint).not.toHaveBeenCalled();
+    expect(evm.isMessageReceived).toHaveBeenCalledWith(expect.any(String), 'arbitrum');
+
+    const mintHash = '0x' + 'cd'.repeat(32);
+    circle.getStellarAttestation.mockResolvedValue({
+      ...attested,
+      forwardState: 'COMPLETE',
+      forwardTxHash: mintHash,
+    });
+    evm.isMessageReceived.mockResolvedValue(true);
+    await expect(service.status('fwd')).resolves.toMatchObject({
+      status: BridgeStatus.COMPLETED,
+      destinationTxHash: mintHash,
+    });
+  });
+
+  it('falls back to a user-signed Arbitrum mint when Circle forwarding fails', async () => {
+    await service.create(request() as any);
+    const expected = (service as any).expectedBurn(current);
+    Object.assign(current, {
+      status: BridgeStatus.DESTINATION_PENDING,
+      sourceTxHash: 'ab'.repeat(32),
+      message: forwardedMessage(expected),
+      attestation: '0x' + '11'.repeat(65),
+      messageNonce: '0x' + '09'.repeat(32),
+    });
+    circle.getStellarAttestation.mockResolvedValue({
+      message: current.message,
+      attestation: current.attestation,
+      forwardState: 'FAILED',
+    });
+    evm.prepareMint.mockResolvedValue({ chainId: '0xa4b1', to: '0x', data: '0x' });
+    await expect(service.status('fwd')).resolves.toMatchObject({
+      status: BridgeStatus.MINT_SIGNATURE_REQUIRED,
+      signingRequest: { type: 'EVM', purpose: 'MINT' },
+    });
+    expect(evm.prepareMint).toHaveBeenCalledWith(
+      evmAddress,
+      current.message,
+      current.attestation,
+      current.messageNonce,
+      'arbitrum',
+    );
   });
 });

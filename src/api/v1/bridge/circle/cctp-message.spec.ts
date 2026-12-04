@@ -1,4 +1,8 @@
-import { normalizeStellarHash, validateBurnMessage } from './cctp-message';
+import {
+  CCTP_FORWARD_HOOK,
+  normalizeStellarHash,
+  validateBurnMessage,
+} from './cctp-message';
 
 export const expectedBurn = {
   destinationDomain: 0,
@@ -57,5 +61,56 @@ describe('CCTP Stellar binary validation', () => {
     expect(
       validateBurnMessage(burnMessage(false), expectedBurn, false).amount,
     ).toBe(1492500n);
+  });
+});
+
+describe('CCTP forwarded (SwiftExRouterStellar) messages', () => {
+  const forwarded = {
+    ...expectedBurn,
+    maxFee: 66514n,
+    minFinality: 1000,
+    hookData: CCTP_FORWARD_HOOK,
+  };
+  function forwardedMessage(executed: number, hook = CCTP_FORWARD_HOOK): string {
+    const b = Buffer.from(burnMessage().slice(2), 'hex');
+    b.writeUInt32BE(1000, 140);
+    b.writeUInt32BE(executed, 144);
+    b.fill(0, 280, 312);
+    b.writeBigUInt64BE(66514n, 304);
+    b.fill(0, 312, 344);
+    b.writeBigUInt64BE(66514n, 336);
+    return '0x' + b.toString('hex') + hook.slice(2);
+  }
+
+  it('builds the forward hook as "cctp-forward" padded to 32 bytes', () => {
+    expect(CCTP_FORWARD_HOOK).toBe(
+      '0x636374702d666f72776172640000000000000000000000000000000000000000',
+    );
+  });
+
+  it.each([1000, 2000])(
+    'accepts a 408-byte forwarded message executed at finality %i',
+    (executed) => {
+      expect(
+        validateBurnMessage(forwardedMessage(executed), forwarded).feeExecuted,
+      ).toBe(66514n);
+    },
+  );
+
+  it('rejects wrong hook data, missing hook, and legacy expectations', () => {
+    const otherHook = '0x' + '11'.repeat(32);
+    expect(() =>
+      validateBurnMessage(forwardedMessage(2000, otherHook), forwarded),
+    ).toThrow(/hook data/);
+    expect(() =>
+      validateBurnMessage(forwardedMessage(2000, '0x'), forwarded),
+    ).toThrow(/message length/);
+    // A legacy (no-hook, finality 2000) expectation never accepts a forwarded message.
+    expect(() =>
+      validateBurnMessage(forwardedMessage(2000), {
+        ...expectedBurn,
+        maxFee: 66514n,
+      }),
+    ).toThrow();
   });
 });

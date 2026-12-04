@@ -5,8 +5,12 @@ import {
   InternalServerErrorException,
   ForbiddenException,
   Inject,
+  Optional,
   forwardRef,
 } from '@nestjs/common';
+import { getAddress } from 'ethers';
+import { BridgeRepository } from '../bridge/repositories/bridge.repository';
+import { BridgeTransfer } from '../bridge/types/bridge-transfer.type';
 import { SwapOrders } from './schema/swapOrder.schema';
 import { SwapOrderStatus } from '../common/enums/order.enum';
 import {
@@ -19,6 +23,7 @@ import { DbResult, SwapOrderRepository } from './swapOrder.repository';
 import { PaginatedResult } from './dto/pagination.dto';
 import {
   getVerifiedWalletAddressFromWallet,
+  getWalletAddressValues,
   resolveWalletChain,
   type Wallet,
   walletContainsAddress,
@@ -40,6 +45,7 @@ export class SwapOrderService {
     @Inject(forwardRef(() => NearIntentPollerService))
     private readonly nearIntentPollerService: NearIntentPollerService,
     private readonly portfolioService: PortfolioService,
+    @Optional() private readonly bridgeRepository?: BridgeRepository,
   ) {}
 
   async store(
@@ -181,15 +187,73 @@ export class SwapOrderService {
   async findOrdersForVerifiedWallet(
     query: OrderByWalletQueryDto,
     verifiedWallet: Wallet,
-  ): Promise<DbResult<PaginatedResult<SwapOrders>>> {
+  ): Promise<
+    DbResult<
+      PaginatedResult<SwapOrders> & {
+        bridgeTransfers?: PaginatedResult<BridgeTransfer>;
+      }
+    >
+  > {
     const verifiedQuery = {
       ...query,
       address: this.resolveVerifiedQueryAddress(query.address, verifiedWallet),
     };
-    return await this.swapOrderRepository.findByWalletWithPagination(
+    const result = await this.swapOrderRepository.findByWalletWithPagination(
       verifiedQuery.address,
       verifiedQuery,
     );
+    if (!result.ok || !this.bridgeRepository) return result;
+    return {
+      ok: true,
+      data: {
+        ...result.data,
+        bridgeTransfers: await this.bridgeTransfersForWallet(
+          query.address ? [query.address] : getWalletAddressValues(verifiedWallet),
+          result.data.page,
+          result.data.limit,
+        ),
+      },
+    };
+  }
+
+  private async bridgeTransfersForWallet(
+    walletAddresses: string[],
+    page: number,
+    limit: number,
+  ): Promise<PaginatedResult<BridgeTransfer>> {
+    const evm = new Set<string>();
+    const stellar = new Set<string>();
+    for (const address of walletAddresses) {
+      const value = address?.trim();
+      if (!value) continue;
+      if (/^0x[a-fA-F0-9]{40}$/.test(value)) evm.add(getAddress(value.toLowerCase()));
+      else if (/^G[A-Z2-7]{55}$/.test(value)) stellar.add(value);
+      else {
+        const account = value.split('-').pop();
+        if (account && /^G[A-Z2-7]{55}$/.test(account)) stellar.add(account);
+      }
+    }
+    let data: BridgeTransfer[] = [];
+    let total = 0;
+    try {
+      ({ data, total } = await this.bridgeRepository!.findByWalletAddresses(
+        { evm: [...evm], stellar: [...stellar] },
+        page,
+        limit,
+      ));
+    } catch (err: any) {
+      this.logger.error(`bridge transfers by wallet failed: ${err?.message ?? err}`);
+    }
+    const totalPages = Math.ceil(total / limit);
+    return {
+      data,
+      total,
+      page,
+      limit,
+      totalPages,
+      hasNext: page < totalPages,
+      hasPrev: page > 1,
+    };
   }
 
   private resolveVerifiedQueryAddress(

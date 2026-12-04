@@ -57,6 +57,14 @@ export class StoreSwapOrderDto {
   @IsOptional()
   walletAddress: string;
 
+  @IsString()
+  @IsOptional()
+  fromAddress?: string;
+
+  @IsString()
+  @IsOptional()
+  toAddress?: string;
+
   @Transform(normalizeSwapNetwork)
   @IsString()
   @IsNotEmpty()

@@ -134,6 +134,9 @@ export class StellarService {
   get messageTransmitterAddress(): string {
     return this.contractAddress('messageTransmitterAddress');
   }
+  get swiftExRouterAddress(): string {
+    return this.contractAddress('swiftExRouterAddress');
+  }
   get treasuryAddress(): string {
     const address = bridgeConfig<string>(
       this.config,
@@ -370,6 +373,103 @@ export class StellarService {
     return (await this.rpc.prepareTransaction(transaction)).toXDR();
   }
 
+  private async readRouter(
+    source: string,
+    method: string,
+    ...args: StellarSdk.xdr.ScVal[]
+  ): Promise<any> {
+    const account = await this.rpc.getAccount(source);
+    const tx = new StellarSdk.TransactionBuilder(account, {
+      fee: '100',
+      networkPassphrase: this.network,
+    })
+      .addOperation(
+        new StellarSdk.Contract(this.swiftExRouterAddress).call(method, ...args),
+      )
+      .setTimeout(30)
+      .build();
+    const sim = await this.rpc.simulateTransaction(tx);
+    if (StellarSdk.rpc.Api.isSimulationError(sim) || !sim.result) {
+      throw new BadGatewayException(`Stellar router ${method} read failed`);
+    }
+    return StellarSdk.scValToNative(sim.result.retval);
+  }
+
+  async routerQuote(source: string, amount: bigint) {
+    this.validateAddress(source);
+    const [split, feeBps, minAmount, paused] = await Promise.all([
+      this.readRouter(
+        source,
+        'quote_fee',
+        StellarSdk.nativeToScVal(amount, { type: 'i128' }),
+      ),
+      this.readRouter(source, 'fee_bps'),
+      this.readRouter(source, 'min_amount'),
+      this.readRouter(source, 'paused'),
+    ]);
+    if (paused === true) {
+      throw new ServiceUnavailableException('Stellar bridge router is paused');
+    }
+    return {
+      fee: BigInt(split[0]),
+      net: BigInt(split[1]),
+      feeBps: Number(feeBps),
+      minAmount: BigInt(minAmount),
+    };
+  }
+
+  async buildRouterForwardedBurnTransaction(
+    address: string,
+    evmRecipient: string,
+    amount: bigint,
+    destinationDomain: number,
+    maxFeeBps: number,
+    forwardFee: bigint,
+  ): Promise<string> {
+    this.validateAddress(address);
+    if (!/^0x[0-9a-fA-F]{40}$/.test(evmRecipient)) {
+      throw new BadRequestException(
+        'A valid destination EVM address is required',
+      );
+    }
+    if (amount <= 0n || forwardFee <= 0n || forwardFee % 10n !== 0n) {
+      throw new BadRequestException('Invalid Stellar bridge amounts');
+    }
+    const [account, network] = await Promise.all([
+      this.rpc.getAccount(address),
+      this.rpc.getNetwork(),
+    ]);
+    if (network.passphrase !== this.network) {
+      throw new ServiceUnavailableException(
+        'Stellar RPC network does not match bridge configuration',
+      );
+    }
+    const tx = new StellarSdk.TransactionBuilder(account, {
+      fee: '100',
+      networkPassphrase: this.network,
+    })
+      .addOperation(
+        new StellarSdk.Contract(this.swiftExRouterAddress).call(
+          'bridge_to_evm_forwarded',
+          StellarSdk.nativeToScVal(address, { type: 'address' }),
+          StellarSdk.nativeToScVal(amount, { type: 'i128' }),
+          StellarSdk.nativeToScVal(destinationDomain, { type: 'u32' }),
+          StellarSdk.xdr.ScVal.scvBytes(
+            Buffer.from(
+              `000000000000000000000000${evmRecipient.slice(2)}`,
+              'hex',
+            ),
+          ),
+          StellarSdk.nativeToScVal(0n, { type: 'i128' }),
+          StellarSdk.nativeToScVal(maxFeeBps, { type: 'u32' }),
+          StellarSdk.nativeToScVal(forwardFee, { type: 'i128' }),
+        ),
+      )
+      .setTimeout(300)
+      .build();
+    return (await this.rpc.prepareTransaction(tx)).toXDR();
+  }
+
   verifyBurnEvents(
     result: StellarSdk.rpc.Api.GetTransactionResponse,
     expected: ExpectedBurn,
@@ -402,16 +502,20 @@ export class StellarService {
     const sameBytes = (value: unknown, hex: string) =>
       (Buffer.isBuffer(value) || value instanceof Uint8Array) &&
       Buffer.from(value).equals(Buffer.from(hex.slice(2), 'hex'));
-    const expectedDepositor = StellarSdk.StrKey.encodeEd25519PublicKey(
-      Buffer.from(expected.messageSender.slice(2), 'hex'),
-    );
+    const expectedDepositor =
+      expected.depositor ??
+      StellarSdk.StrKey.encodeEd25519PublicKey(
+        Buffer.from(expected.messageSender.slice(2), 'hex'),
+      );
+    const expectedFinality = BigInt(expected.minFinality ?? 2000);
     const matches = {
       topicCount: deposit.topics.length >= 4,
       dataCount: depositData.length >= 7,
       burnToken: deposit.topics[1] === this.usdcContractAddress,
       depositor: deposit.topics[2] === expectedDepositor,
       finalityTopic:
-        deposit.topics[3] != null && BigInt(deposit.topics[3]) === 2000n,
+        deposit.topics[3] != null &&
+        BigInt(deposit.topics[3]) === expectedFinality,
       amount:
         depositData[0] != null && BigInt(depositData[0] as any) === expected.amount,
       mintRecipient: sameBytes(depositData[1], expected.mintRecipient),
@@ -422,7 +526,7 @@ export class StellarService {
       destinationCaller: sameBytes(depositData[4], `0x${'00'.repeat(32)}`),
       maxFee:
         depositData[5] != null && BigInt(depositData[5] as any) === expected.maxFee,
-      hook: sameBytes(depositData[6], '0x'),
+      hook: sameBytes(depositData[6], expected.hookData ?? '0x'),
     };
     if (!Object.values(matches).every(Boolean)) {
       console.error('Stellar deposit verification mismatch', {

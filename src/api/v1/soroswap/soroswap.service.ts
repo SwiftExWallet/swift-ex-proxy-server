@@ -21,9 +21,69 @@ import {
 } from '@stellar/stellar-sdk';
 
 import {
+  QuoteResponse,
+  SoroswapSDK,
+  SupportedNetworks,
+  SupportedProtocols,
+  TradeType,
+} from '@soroswap/sdk';
+
+import {
   BroadcastSoroswapDto,
   SoroswapQuoteDto,
 } from './dto/soroswap.dto';
+
+type SoroswapNetwork = 'TESTNET' | 'MAINNET';
+
+function resolveSoroswapNetwork(): SoroswapNetwork {
+  const raw = (
+    process.env.STELLAR_NETWORK ?? ''
+  ).trim();
+  const value = raw.toLowerCase();
+
+  if (
+    value === 'mainnet' ||
+    value === 'public' ||
+    raw === String(Networks.PUBLIC)
+  ) {
+    return 'MAINNET';
+  }
+
+  return 'TESTNET';
+}
+
+const MAINNET_HORIZON_URL =
+  'https://horizon.stellar.org';
+
+type MainnetQuote = {
+  network: 'MAINNET';
+  protocol: 'SOROSWAP';
+  quoteType: 'SDK';
+
+  platform: string;
+  priceImpactPct: string;
+  routePlan: {
+    protocol: string;
+    path: string[];
+    percent: string;
+  }[];
+
+  assetIn: string;
+  assetOut: string;
+
+  amountIn: string;
+  estimatedAmountOut: string;
+  minimumAmountOut: string;
+
+  amountInFormatted: string;
+  estimatedAmountOutFormatted: string;
+  minimumAmountOutFormatted: string;
+
+  decimalsIn: number;
+  decimalsOut: number;
+
+  slippageBps: number;
+};
 
 // ---------------------------------------
 // VERIFIED SOROSWAP TESTNET CONTRACTS
@@ -52,6 +112,14 @@ const ASSUMED_FEE_BPS = 30n;
 // 1% slippage
 const SLIPPAGE_BPS = 100n;
 
+function resolveSlippageBps(
+  dto: SoroswapQuoteDto,
+): bigint {
+  return dto.slippageBps !== undefined
+    ? BigInt(dto.slippageBps)
+    : SLIPPAGE_BPS;
+}
+
 const SWAP_EXPIRY_MS = 5 * 60 * 1000;
 
 type PendingSwap = {
@@ -60,7 +128,7 @@ type PendingSwap = {
 };
 
 type DirectQuote = {
-  network: 'TESTNET';
+  network: SoroswapNetwork;
   protocol: 'SOROSWAP';
   quoteType: 'INDICATIVE';
 
@@ -91,10 +159,18 @@ export class SoroswapService {
     SoroswapService.name,
   );
 
-  private readonly server: rpc.Server;
+  private readonly network: SoroswapNetwork;
+
+  private readonly server: rpc.Server | null;
   private readonly horizon: Horizon.Server;
 
+  // Mainnet only.
+  private readonly sdk: SoroswapSDK | null;
+
   private readonly queryAccount: string;
+
+  private readonly decimalsCache =
+    new Map<string, number>();
 
   // Development-only storage.
   // Use Redis or DB for production.
@@ -102,34 +178,131 @@ export class SoroswapService {
     new Map<string, PendingSwap>();
 
   constructor() {
-    if (
-      process.env.SOROSWAP_ENVIRONMENT !== 'dev'
-    ) {
-      this.logger.log(
-        'Soroswap service currently supports TESTNET only',
-      );
-    }
+    this.network = resolveSoroswapNetwork();
+    const isMainnet =
+      this.network === 'MAINNET';
+
+    this.logger.log(
+      `Soroswap service running on ${this.network}` +
+        (isMainnet ? ' (Soroswap SDK)' : ''),
+    );
 
     this.queryAccount =
       process.env.SOROSWAP_QUERY_ACCOUNT || '';
 
-    if (!this.queryAccount) {
+    // Testnet only: simulates read-only contract calls.
+    // Mainnet reads decimals and balances through the Soroswap SDK.
+    if (!isMainnet && !this.queryAccount) {
       this.logger.log(
-        'Soroswap query account is required on TESTNET only',
+        'Soroswap query account (SOROSWAP_QUERY_ACCOUNT) is required on TESTNET',
       );
     }
 
     this.validateWallet(this.queryAccount);
 
-    this.server = new rpc.Server(
+    // Mainnet uses RPC only for getTransactionStatus, and has no public
+    // SDF Soroban RPC to default to.
+    const rpcUrl =
       process.env.PROVIDER_RPC_SRB ||
-        'https://soroban-testnet.stellar.org',
-    );
+      (isMainnet
+        ? ''
+        : 'https://soroban-testnet.stellar.org');
+
+    if (!rpcUrl) {
+      this.logger.warn(
+        'PROVIDER_RPC_SRB is not set: Soroswap transaction status is unavailable on MAINNET',
+      );
+    }
+
+    this.server = rpcUrl
+      ? new rpc.Server(rpcUrl)
+      : null;
 
     this.horizon = new Horizon.Server(
       process.env.STELLAR_HORIZON_URL ||
-        'https://horizon-testnet.stellar.org',
+        (isMainnet
+          ? MAINNET_HORIZON_URL
+          : 'https://horizon-testnet.stellar.org'),
     );
+
+    const apiKey =
+      process.env.SOROSWAP_API_KEY || '';
+
+    if (isMainnet && !apiKey) {
+      this.logger.error(
+        'SOROSWAP_API_KEY is required for Soroswap on MAINNET',
+      );
+    }
+
+    this.sdk =
+      isMainnet && apiKey
+        ? new SoroswapSDK({
+            apiKey,
+            baseUrl:
+              process.env.SOROSWAP_API_URL ||
+              undefined,
+            defaultNetwork:
+              SupportedNetworks.MAINNET,
+            timeout: 30_000,
+          })
+        : null;
+  }
+
+  private get passphrase(): string {
+    return this.network === 'MAINNET'
+      ? Networks.PUBLIC
+      : NETWORK;
+  }
+
+  private rpcServer(): rpc.Server {
+    if (!this.server) {
+      throw new InternalServerErrorException(
+        `Soroswap RPC (PROVIDER_RPC_SRB) is not configured for ${this.network}`,
+      );
+    }
+
+    return this.server;
+  }
+
+  private soroswapSdk(): SoroswapSDK {
+    if (!this.sdk) {
+      throw new InternalServerErrorException(
+        'Soroswap SDK (SOROSWAP_API_KEY) is not configured for MAINNET',
+      );
+    }
+
+    return this.sdk;
+  }
+
+  private async callSdk<T>(
+    action: string,
+    fn: (sdk: SoroswapSDK) => Promise<T>,
+  ): Promise<T> {
+    const sdk = this.soroswapSdk();
+
+    try {
+      return await fn(sdk);
+    } catch (error: unknown) {
+      if (error instanceof HttpException) {
+        throw error;
+      }
+
+      // The SDK rejects with the API's error body,
+      // or with the raw network error.
+      const details =
+        error instanceof Error
+          ? error.message
+          : error;
+
+      this.logger.error(
+        `Soroswap SDK ${action} failed: ${JSON.stringify(details)}`,
+      );
+
+      throw new BadRequestException({
+        message: `Soroswap ${action} failed`,
+        details,
+      });
+    }
   }
 
   // ---------------------------------------
@@ -289,7 +462,7 @@ export class SoroswapService {
       account,
       {
         fee: BASE_FEE,
-        networkPassphrase: NETWORK,
+        networkPassphrase: this.passphrase,
       },
     )
       .addOperation(
@@ -302,7 +475,7 @@ export class SoroswapService {
       .build();
 
     const simulation =
-      await this.server.simulateTransaction(
+      await this.rpcServer().simulateTransaction(
         tx,
       );
 
@@ -336,12 +509,376 @@ export class SoroswapService {
 
   async quote(
     dto: SoroswapQuoteDto,
+  ): Promise<DirectQuote | MainnetQuote> {
+    if (this.network === 'MAINNET') {
+      try {
+        const { quote } =
+          await this.quoteMainnet(dto);
+        return quote;
+      } catch (error) {
+        this.handleError(
+          error,
+          'Failed to get Soroswap quote',
+        );
+      }
+    }
+
+    return this.quoteTestnet(dto);
+  }
+
+  async prepareSwap(
+    dto: SoroswapQuoteDto,
+    walletAddress: string,
+  ) {
+    if (this.network === 'MAINNET') {
+      return this.prepareSwapMainnet(
+        dto,
+        walletAddress,
+      );
+    }
+
+    return this.prepareSwapTestnet(
+      dto,
+      walletAddress,
+    );
+  }
+
+  // ---------------------------------------
+  // MAINNET (SOROSWAP SDK)
+  // ---------------------------------------
+
+  private validateMainnetPair(
+    assetIn: string,
+    assetOut: string,
+  ): void {
+    const contractRe = /^C[A-Z2-7]{55}$/;
+
+    if (
+      !contractRe.test(assetIn) ||
+      !contractRe.test(assetOut)
+    ) {
+      throw new BadRequestException(
+        'assetIn and assetOut must be Soroban token contract addresses (C...)',
+      );
+    }
+
+    if (assetIn === assetOut) {
+      throw new BadRequestException(
+        'assetIn and assetOut must be different',
+      );
+    }
+  }
+
+  private async getDecimals(
+    asset: string,
+  ): Promise<number> {
+    const cached =
+      this.decimalsCache.get(asset);
+    if (cached !== undefined) {
+      return cached;
+    }
+
+    // Only the asset metadata is used here, so the token's own contract
+    // address serves as the holder; no query account is needed.
+    const response = await this.callSdk(
+      'token info',
+      (sdk) =>
+        sdk.getTokenBalance(
+          asset,
+          asset,
+          SupportedNetworks.MAINNET,
+        ),
+    );
+
+    const decimals = Number(
+      response.balance?.asset?.decimals,
+    );
+
+    if (
+      !Number.isInteger(decimals) ||
+      decimals < 0
+    ) {
+      throw new BadRequestException(
+        'Invalid token decimals',
+      );
+    }
+
+    this.decimalsCache.set(asset, decimals);
+    return decimals;
+  }
+
+  private async quoteMainnet(
+    dto: SoroswapQuoteDto,
+  ): Promise<{
+    quote: MainnetQuote;
+    raw: QuoteResponse;
+  }> {
+    this.validateMainnetPair(
+      dto.assetIn,
+      dto.assetOut,
+    );
+
+    const slippageBps =
+      resolveSlippageBps(dto);
+
+    const [decimalsIn, decimalsOut] =
+      await Promise.all([
+        this.getDecimals(dto.assetIn),
+        this.getDecimals(dto.assetOut),
+      ]);
+
+    const amount = this.toBaseUnits(
+      dto.amount,
+      decimalsIn,
+    );
+
+    if (amount <= 0n) {
+      throw new BadRequestException(
+        'Amount must be greater than zero',
+      );
+    }
+
+    const raw = await this.callSdk(
+      'quote',
+      (sdk) =>
+        sdk.quote(
+          {
+            assetIn: dto.assetIn,
+            assetOut: dto.assetOut,
+            amount,
+            tradeType: TradeType.EXACT_IN,
+            protocols: [
+              SupportedProtocols.SOROSWAP,
+            ],
+            slippageBps: Number(slippageBps),
+          },
+          SupportedNetworks.MAINNET,
+        ),
+    );
+
+    // The API returns amounts as JSON strings/numbers despite the bigint types.
+    const amountIn = BigInt(
+      String(raw.amountIn),
+    );
+    const estimatedAmountOut = BigInt(
+      String(raw.amountOut),
+    );
+    const minimumAmountOut = BigInt(
+      String(raw.otherAmountThreshold),
+    );
+
+    if (
+      estimatedAmountOut <= 0n ||
+      minimumAmountOut <= 0n
+    ) {
+      throw new BadRequestException(
+        'Swap output is too small',
+      );
+    }
+
+    return {
+      raw,
+      quote: {
+        network: 'MAINNET',
+        protocol: 'SOROSWAP',
+        quoteType: 'SDK',
+
+        platform: String(raw.platform),
+        priceImpactPct: String(
+          raw.priceImpactPct,
+        ),
+        routePlan: (raw.routePlan ?? []).map(
+          (plan) => ({
+            protocol: String(
+              plan.swapInfo.protocol,
+            ),
+            path: plan.swapInfo.path,
+            percent: String(plan.percent),
+          }),
+        ),
+
+        assetIn: dto.assetIn,
+        assetOut: dto.assetOut,
+
+        amountIn: amountIn.toString(),
+        estimatedAmountOut:
+          estimatedAmountOut.toString(),
+        minimumAmountOut:
+          minimumAmountOut.toString(),
+
+        amountInFormatted: this.formatUnits(
+          amountIn,
+          decimalsIn,
+        ),
+        estimatedAmountOutFormatted:
+          this.formatUnits(
+            estimatedAmountOut,
+            decimalsOut,
+          ),
+        minimumAmountOutFormatted:
+          this.formatUnits(
+            minimumAmountOut,
+            decimalsOut,
+          ),
+
+        decimalsIn,
+        decimalsOut,
+
+        slippageBps: Number(slippageBps),
+      },
+    };
+  }
+
+  private async prepareSwapMainnet(
+    dto: SoroswapQuoteDto,
+    walletAddress: string,
+  ) {
+    try {
+      this.validateWallet(walletAddress);
+
+      const { quote, raw } =
+        await this.quoteMainnet(dto);
+
+      const amountIn = BigInt(
+        quote.amountIn,
+      );
+
+      const { balance: tokenBalance } =
+        await this.callSdk(
+          'balance',
+          (sdk) =>
+            sdk.getTokenBalance(
+              walletAddress,
+              dto.assetIn,
+              SupportedNetworks.MAINNET,
+            ),
+        );
+
+      // availableRaw excludes the XLM reserve; spendable is what matters.
+      const balance = BigInt(
+        String(
+          tokenBalance?.availableRaw ??
+            tokenBalance?.rawAmount ??
+            '0',
+        ),
+      );
+
+      if (balance < amountIn) {
+        throw new BadRequestException({
+          message:
+            'Insufficient token balance',
+          asset: dto.assetIn,
+          required: amountIn.toString(),
+          available: balance.toString(),
+          requiredFormatted:
+            quote.amountInFormatted,
+          availableFormatted:
+            this.formatUnits(
+              balance,
+              quote.decimalsIn,
+            ),
+        });
+      }
+
+      const built = await this.callSdk(
+        'build',
+        (sdk) =>
+          sdk.build(
+            {
+              quote: raw,
+              from: walletAddress,
+              to: walletAddress,
+            },
+            SupportedNetworks.MAINNET,
+          ),
+      );
+
+      // Never hand the user an XDR we have not checked.
+      const transaction =
+        TransactionBuilder.fromXDR(
+          built.xdr,
+          Networks.PUBLIC,
+        );
+
+      if (
+        transaction instanceof
+        FeeBumpTransaction
+      ) {
+        throw new BadRequestException(
+          'Fee-bump transactions are not supported',
+        );
+      }
+
+      if (
+        transaction.source !==
+        walletAddress
+      ) {
+        throw new BadRequestException(
+          'Built transaction source does not match verified wallet',
+        );
+      }
+
+      const transactionHash = transaction
+        .hash()
+        .toString('hex');
+
+      const expiresAt =
+        Date.now() + SWAP_EXPIRY_MS;
+
+      this.pendingSwaps.set(
+        transactionHash,
+        {
+          walletAddress,
+          expiresAt,
+        },
+      );
+
+      return {
+        success: true,
+
+        network: 'MAINNET',
+
+        from: walletAddress,
+        to: walletAddress,
+
+        quote,
+
+        action: built.action,
+        description: built.description,
+
+        transactionHash,
+
+        // Unsigned XDR built by the Soroswap API.
+        // Sign this with Freighter.
+        xdr: built.xdr,
+
+        expiresAt: new Date(
+          expiresAt,
+        ).toISOString(),
+      };
+    } catch (error) {
+      this.handleError(
+        error,
+        'Failed to prepare Soroswap swap',
+      );
+    }
+  }
+
+  // ---------------------------------------
+  // TESTNET (DIRECT CONTRACT CALLS)
+  // ---------------------------------------
+
+  private async quoteTestnet(
+    dto: SoroswapQuoteDto,
   ): Promise<DirectQuote> {
     try {
       this.validatePair(
         dto.assetIn,
         dto.assetOut,
       );
+
+      const slippageBps =
+        resolveSlippageBps(dto);
 
       const [
         token0Raw,
@@ -462,7 +999,7 @@ export class SoroswapService {
 
       const minimumAmountOut =
         estimatedAmountOut *
-        (BPS - SLIPPAGE_BPS) /
+        (BPS - slippageBps) /
         BPS;
 
       if (
@@ -519,7 +1056,7 @@ export class SoroswapService {
           Number(ASSUMED_FEE_BPS),
 
         slippageBps:
-          Number(SLIPPAGE_BPS),
+          Number(slippageBps),
       };
     } catch (error) {
       this.handleError(
@@ -529,7 +1066,7 @@ export class SoroswapService {
     }
   }
 
-  async prepareSwap(
+  private async prepareSwapTestnet(
     dto: SoroswapQuoteDto,
     walletAddress: string,
   ) {
@@ -539,7 +1076,7 @@ export class SoroswapService {
       );
 
       const quote =
-        await this.quote(dto);
+        await this.quoteTestnet(dto);
 
       const amountIn =
         BigInt(quote.amountIn);
@@ -633,7 +1170,7 @@ export class SoroswapService {
         account,
         {
           fee: BASE_FEE,
-          networkPassphrase: NETWORK,
+          networkPassphrase: this.passphrase,
         },
       )
         .addOperation(operation)
@@ -641,7 +1178,7 @@ export class SoroswapService {
         .build();
 
       const simulation =
-        await this.server.simulateTransaction(
+        await this.rpcServer().simulateTransaction(
           tx,
         );
 
@@ -813,7 +1350,7 @@ export class SoroswapService {
       const transaction =
         TransactionBuilder.fromXDR(
           dto.signedXdr,
-          NETWORK,
+          this.passphrase,
         );
 
 
@@ -877,8 +1414,41 @@ export class SoroswapService {
         );
       }
 
+      if (this.network === 'MAINNET') {
+        const sent = await this.callSdk(
+          'send',
+          (sdk) =>
+            sdk.send(
+              dto.signedXdr,
+              SupportedNetworks.MAINNET,
+            ),
+        );
+
+        this.pendingSwaps.delete(hash);
+
+        if (!sent.success) {
+          throw new BadRequestException({
+            message:
+              'Swap transaction failed on-chain',
+            hash: sent.txHash,
+            status: 'FAILED',
+            ledger: sent.ledger,
+          });
+        }
+
+        return {
+          success: true,
+          pending: false,
+          network: 'MAINNET',
+          hash: sent.txHash,
+          status: 'SUCCESS',
+          ledger: sent.ledger,
+          result: sent.result,
+        };
+      }
+
       const submitted =
-        await this.server.sendTransaction(
+        await this.rpcServer().sendTransaction(
           transaction,
         );
 
@@ -908,7 +1478,7 @@ export class SoroswapService {
         attempt++
       ) {
         const result =
-          await this.server.getTransaction(
+          await this.rpcServer().getTransaction(
             submitted.hash,
           );
 
@@ -991,7 +1561,7 @@ export class SoroswapService {
       }
 
       const result =
-        await this.server.getTransaction(
+        await this.rpcServer().getTransaction(
           hash,
         );
 
