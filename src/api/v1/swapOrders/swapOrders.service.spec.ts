@@ -164,6 +164,45 @@ describe('SwapOrderService wallet ownership', () => {
     );
   });
 
+  it('refreshes the destination EVM portfolio for a Stellar-source order', async () => {
+    const order = {
+      txHash: 'stellar-txhash',
+      deviceId: { toString: () => 'device-id' },
+      walletAddress: `G${'A'.repeat(55)}`,
+      toAddress: '0x1234567890123456789012345678901234567890',
+      fromChain: 'XLM',
+      toChain: 'ARB',
+    };
+    repository.findByTxHash.mockResolvedValue({ ok: true, data: order });
+    repository.updateStatus.mockResolvedValue({ ok: true, data: undefined });
+    portfolioService.refreshPortfolio.mockResolvedValue(undefined);
+
+    await service.updateOrderStatus('stellar-txhash', SwapOrderStatus.COMPLETED);
+
+    expect(portfolioService.refreshPortfolio).toHaveBeenCalledWith(
+      'device-id',
+      order.toAddress,
+      ['ARB'],
+    );
+  });
+
+  it('skips portfolio refresh for a Stellar-source order without an EVM recipient', async () => {
+    const order = {
+      txHash: 'stellar-txhash',
+      deviceId: { toString: () => 'device-id' },
+      walletAddress: `G${'A'.repeat(55)}`,
+      toAddress: `G${'B'.repeat(55)}`,
+      fromChain: 'XLM',
+      toChain: 'XLM',
+    };
+    repository.findByTxHash.mockResolvedValue({ ok: true, data: order });
+    repository.updateStatus.mockResolvedValue({ ok: true, data: undefined });
+
+    await service.updateOrderStatus('stellar-txhash', SwapOrderStatus.COMPLETED);
+
+    expect(portfolioService.refreshPortfolio).not.toHaveBeenCalled();
+  });
+
   it('skips portfolio refresh after completed status update without device id', async () => {
     const order = {
       txHash: '0xwebtxhash',

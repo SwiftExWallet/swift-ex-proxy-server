@@ -18,6 +18,7 @@ jest.mock('axios', () => ({
 }));
 
 import axios from 'axios';
+import { ethers } from 'ethers';
 import { ChainId } from '../../common/enums/chain.enum';
 import { ResolvedSwapQuoteDto } from '../../common/dto/swapQuote.dto';
 import { ProviderErrorCode } from '../../common/utils/provider-error.util';
@@ -150,6 +151,66 @@ describe('UniswapService', () => {
       expect(feeData.maxFeePerGas.toString()).toBe('30');
     },
   );
+
+  it('approves exactly the swap input amount, not an unlimited allowance', async () => {
+    (JsonRpcProvider as unknown as jest.Mock).mockImplementation(() => ({
+      getTransactionCount: jest.fn().mockResolvedValue(7),
+      getFeeData: jest.fn().mockResolvedValue({
+        maxFeePerGas: BigNumber.from('30'),
+        maxPriorityFeePerGas: BigNumber.from('5'),
+      }),
+    }));
+    const router = '0x4444444444444444444444444444444444444444';
+    jest.spyOn(service, 'getQuote').mockResolvedValue({
+      methodParameters: { to: router, calldata: '0x1234', value: '0x0' },
+    } as any);
+
+    const txs = await service.buildSwapTx({
+      ...resolvedDto,
+      tokenIn: { ...resolvedDto.tokenIn, decimals: '6' },
+      amount: '0.4',
+    });
+
+    const erc20 = new ethers.Interface([
+      'function approve(address spender,uint256 amount)',
+    ]);
+    const [spender, amount] = erc20.decodeFunctionData(
+      'approve',
+      txs[0].data as string,
+    );
+    expect(spender.toLowerCase()).toBe(router);
+    expect(amount.toString()).toBe('400000');
+  });
+
+  it('uses the node priority fee, so L2 fees stay near the network gas price', async () => {
+    // Arbitrum-like: base fee 0.02 gwei, eth_maxPriorityFeePerGas 0. ethers v5 getFeeData()
+    // would report a 1.5 gwei tip and maxFee ~1.54 gwei.
+    const send = jest.fn().mockResolvedValue('0x0');
+    (JsonRpcProvider as unknown as jest.Mock).mockImplementation(() => ({
+      getTransactionCount: jest.fn().mockResolvedValue(7),
+      getFeeData: jest.fn().mockResolvedValue({
+        lastBaseFeePerGas: BigNumber.from('20000000'),
+        maxFeePerGas: BigNumber.from('1540000000'),
+        maxPriorityFeePerGas: BigNumber.from('1500000000'),
+      }),
+      send,
+    }));
+    jest.spyOn(service, 'getQuote').mockResolvedValue({
+      methodParameters: {
+        to: '0x4444444444444444444444444444444444444444',
+        calldata: '0x1234',
+        value: '0x0',
+      },
+    } as any);
+
+    const txs = await service.buildSwapTx(resolvedDto);
+
+    expect(send).toHaveBeenCalledWith('eth_maxPriorityFeePerGas', []);
+    txs.forEach((tx) => {
+      // (2 * 20000000 + 0) * 1.2 = 48000000 wei, within 3x of a 20000000 network price.
+      expect(tx).toMatchObject({ maxFeePerGas: '48000000', maxPriorityFeePerGas: '0' });
+    });
+  });
 
   it('normalizes and wraps swap transaction builds', async () => {
     const txs = [{ to: '0x4444444444444444444444444444444444444444' }];

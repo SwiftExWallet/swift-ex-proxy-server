@@ -649,6 +649,10 @@ export class SoroswapService {
             tradeType: TradeType.EXACT_IN,
             protocols: [
               SupportedProtocols.SOROSWAP,
+              SupportedProtocols.AQUA,
+              SupportedProtocols.SUSHI,
+              SupportedProtocols.SDEX,
+              SupportedProtocols.CURVE,
             ],
             slippageBps: Number(slippageBps),
           },

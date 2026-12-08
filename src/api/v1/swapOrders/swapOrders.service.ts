@@ -33,6 +33,7 @@ import { swapProvider } from '../common/enums/chain.enum';
 import { NearIntentPollerService } from '../swap/nearIntent/nearIntentPoller.service';
 import { PortfolioService } from '../portfolio/portfolio.service';
 import { RedisService } from '../redis/redis.service';
+import { isStellarAddress } from '../common/utils/address.util';
 
 const SUCCESS_STATUSES = [SwapOrderStatus.COMPLETED, SwapOrderStatus.EXECUTED];
 
@@ -304,12 +305,18 @@ export class SwapOrderService {
       return;
     }
 
-    const chains = [
-      ...new Set([order.fromChain, order.toChain].filter(Boolean)),
-    ];
+    const stellarSource = isStellarAddress(order.walletAddress);
+    const address = stellarSource ? order.toAddress : order.walletAddress;
+    if (!address || isStellarAddress(address)) {
+      return;
+    }
+
+    const chains = stellarSource
+      ? [order.toChain].filter(Boolean)
+      : [...new Set([order.fromChain, order.toChain].filter(Boolean))];
 
     this.portfolioService
-      .refreshPortfolio(order.deviceId.toString(), order.walletAddress, chains)
+      .refreshPortfolio(order.deviceId.toString(), address, chains)
       .catch((err) =>
         this.logger.error('portfolio refresh trigger failed', {
           txHash: order.txHash,

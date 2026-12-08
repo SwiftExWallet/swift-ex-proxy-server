@@ -57,6 +57,34 @@ export class UniswapService {
     return withProviderControls(`uniswap:quoter:${action}`, operation);
   }
 
+  private async resolveEip1559Fees(
+    provider: JsonRpcProvider,
+    feeData: {
+      lastBaseFeePerGas?: { toString(): string } | null;
+      maxFeePerGas?: { toString(): string } | null;
+      maxPriorityFeePerGas?: { toString(): string } | null;
+    },
+  ): Promise<{
+    maxFeePerGas: { toString(): string } | null | undefined;
+    maxPriorityFeePerGas: { toString(): string } | null | undefined;
+  }> {
+    const fallback = {
+      maxFeePerGas: feeData.maxFeePerGas,
+      maxPriorityFeePerGas: feeData.maxPriorityFeePerGas,
+    };
+    if (feeData.lastBaseFeePerGas == null) return fallback;
+    try {
+      const tipHex = await this.withProviderControl('priority-fee', () =>
+        provider.send('eth_maxPriorityFeePerGas', []),
+      );
+      const tip = BigInt(tipHex);
+      const baseFee = BigInt(feeData.lastBaseFeePerGas.toString());
+      return { maxFeePerGas: baseFee * 2n + tip, maxPriorityFeePerGas: tip };
+    } catch {
+      return fallback;
+    }
+  }
+
   private isZeroAddress(value: string): boolean {
     const list = [
       '0X0000000000000000000000000000000000000000',
@@ -294,6 +322,7 @@ export class UniswapService {
       const feeData = await this.withProviderControl('fee-data', () =>
         provider.getFeeData(),
       );
+      const fees = await this.resolveEip1559Fees(provider, feeData);
       const isNativeIn = this.isZeroAddress(tokenIn.address);
       const erc20Interface = new ethers.Interface([
         'function approve(address spender,uint256 amount)',
@@ -305,13 +334,13 @@ export class UniswapService {
           from: recipient,
           data: erc20Interface.encodeFunctionData('approve', [
             route.methodParameters.to,
-            ethers.MaxUint256,
+            this.toBaseUnitAmount(swapQuote),
           ]),
           nonce: nonce,
           chainId: tokenIn.chainId,
           type: 2,
-          maxFeePerGas: bumpEvmFee(feeData.maxFeePerGas)?.toString(),
-          maxPriorityFeePerGas: bumpEvmFee(feeData.maxPriorityFeePerGas)?.toString(),
+          maxFeePerGas: bumpEvmFee(fees.maxFeePerGas)?.toString(),
+          maxPriorityFeePerGas: bumpEvmFee(fees.maxPriorityFeePerGas)?.toString(),
           gasLimit: '76056',
         });
       }
@@ -324,8 +353,8 @@ export class UniswapService {
         nonce: isNativeIn ? nonce : nonce + 1,
         chainId: tokenIn.chainId,
         type: 2,
-        maxFeePerGas: bumpEvmFee(feeData.maxFeePerGas)?.toString(),
-        maxPriorityFeePerGas: bumpEvmFee(feeData.maxPriorityFeePerGas)?.toString(),
+        maxFeePerGas: bumpEvmFee(fees.maxFeePerGas)?.toString(),
+        maxPriorityFeePerGas: bumpEvmFee(fees.maxPriorityFeePerGas)?.toString(),
         gasLimit: '220000',
       });
       return txs;

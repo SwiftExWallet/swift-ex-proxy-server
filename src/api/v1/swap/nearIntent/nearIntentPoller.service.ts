@@ -17,6 +17,7 @@ import { SwapOrderStatus } from '../../common/enums/order.enum';
 import { swapProvider } from '../../common/enums/chain.enum';
 import { ExhaustedOrderRepository } from '../../swapOrders/exhaustedOrder.repository';
 import { PortfolioService } from '../../portfolio/portfolio.service';
+import { isStellarAddress } from '../../common/utils/address.util';
 
 interface NearIntentRedisState {
   memo?: string;
@@ -279,7 +280,7 @@ export class NearIntentPollerService implements OnModuleInit {
     }
 
     const { deviceId, walletAddress, fromChain } = result.data;
-    if (!deviceId) {
+    if (!deviceId || !walletAddress || isStellarAddress(walletAddress)) {
       return;
     }
 

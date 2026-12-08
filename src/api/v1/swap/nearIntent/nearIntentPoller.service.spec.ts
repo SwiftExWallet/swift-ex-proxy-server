@@ -131,4 +131,21 @@ describe('NearIntentPollerService', () => {
 
     expect(portfolioService.refreshPortfolio).not.toHaveBeenCalled();
   });
+
+  it('skips source portfolio refresh for a Stellar source wallet', async () => {
+    swapOrderService.findById.mockResolvedValue({
+      ok: true,
+      data: {
+        deviceId: { toString: () => 'device-id' },
+        walletAddress: `G${'A'.repeat(55)}`,
+        fromChain: 'XLM',
+      },
+    });
+
+    const service = createService();
+
+    await (service as any).refreshSourcePortfolio('order-id');
+
+    expect(portfolioService.refreshPortfolio).not.toHaveBeenCalled();
+  });
 });
