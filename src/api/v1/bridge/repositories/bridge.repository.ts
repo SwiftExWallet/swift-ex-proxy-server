@@ -64,6 +64,7 @@ export interface UpdateBridgeTransferData {
   leaseOwner?: string | null;
   leaseExpiresAt?: Date | null;
   forwardState?: string | null;
+  notifiedAt?: Date | null;
 
   error?: string | null;
 }
@@ -304,6 +305,40 @@ export class BridgeRepository {
     if (!saved)
       throw new ConflictException('Bridge transfer was updated concurrently.');
     return this.emitIfFinal(saved);
+  }
+
+  async findByActiveStellarKey(
+    activeStellarKey: string,
+  ): Promise<BridgeTransfer | null> {
+    return this.model
+      .findOne({ activeStellarKey })
+      .select('-_id -__v')
+      .lean()
+      .exec();
+  }
+
+  async findStaleUnsigned(
+    updatedBefore: Date,
+    limit = 25,
+  ): Promise<BridgeTransfer[]> {
+    return this.model
+      .find({
+        direction: BridgeDirection.STELLAR_TO_EVM,
+        status: {
+          $in: [
+            BridgeStatus.APPROVAL_SIGNATURE_REQUIRED,
+            BridgeStatus.BURN_SIGNATURE_REQUIRED,
+          ],
+        },
+        activeStellarKey: { $type: 'string' },
+        sourceTxHash: null,
+        updatedAt: { $lte: updatedBefore },
+      })
+      .sort({ updatedAt: 1 })
+      .limit(limit)
+      .select('-_id -__v')
+      .lean()
+      .exec();
   }
 
   async findRecoverable(limit = 25): Promise<BridgeTransfer[]> {

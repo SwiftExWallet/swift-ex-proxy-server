@@ -8,6 +8,7 @@ import {
   rateLimitByIpDeviceAndWallet,
 } from '../common/decorators/rate-limit.decorator';
 import { BroadcastTransactionDto } from '../common/dto/broadcastTransaction.dto';
+import { EvmRpcRelayDto } from '../common/dto/evmRpcRelay.dto';
 import { GetTokenInfoDto } from '../common/dto/fetchTokenInfo.dto';
 import { PrepareTransactionDto } from '../common/dto/prepareTransaction.dto';
 import { SwapQuoteDto } from '../common/dto/swapQuote.dto';
@@ -190,6 +191,24 @@ export class EvmController {
       prepareTransactionDto,
       req.wallet,
     );
+    res.status(200).json(data);
+  }
+
+  @Post(':chain/rpc')
+  @BodySizeLimit(BODY_SIZE_LIMITS.standard, 'evm-rpc-relay')
+  @RateLimit(
+    ...rateLimitByIpDeviceAndWallet('evm-rpc-relay', {
+      ip: 120,
+      device: 60,
+      wallet: 60,
+    }),
+  )
+  async relayRpc(
+    @Res() res,
+    @Param('chain') chain: string,
+    @Body() evmRpcRelayDto: EvmRpcRelayDto,
+  ) {
+    const data = await this.evmService.relayRpc(chain, evmRpcRelayDto);
     res.status(200).json(data);
   }
 }

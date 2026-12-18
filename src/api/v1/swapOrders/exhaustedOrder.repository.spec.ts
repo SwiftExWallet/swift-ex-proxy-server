@@ -39,11 +39,14 @@ describe('ExhaustedOrderRepository', () => {
     expect(model.findOneAndUpdate).toHaveBeenCalledWith(
       { txHash: '0xhash' },
       {
-        txHash: '0xhash',
-        exhaustedAt: new Date('2026-01-02T03:04:05.000Z'),
-        provider: swapProvider.ONEINCH_FUSION_PLUS,
-        swapOrderId: 'order-id',
-        deviceFcmToken: 'fcm-token',
+        $set: {
+          txHash: '0xhash',
+          provider: swapProvider.ONEINCH_FUSION_PLUS,
+          swapOrderId: 'order-id',
+          deviceFcmToken: 'fcm-token',
+        },
+        // Only set on first insert so re-exhausting keeps the original window.
+        $setOnInsert: { exhaustedAt: new Date('2026-01-02T03:04:05.000Z') },
       },
       { upsert: true },
     );

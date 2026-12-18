@@ -79,7 +79,7 @@ export const SUPPORTED_QUOTE_CHAIN_IDS = [
   ChainId.BSC,
   ChainId.POL,
   ChainId.OP138,
-  ChainId.ETH,
+  ChainId.OPT,
 ] as const;
 
 export enum swapProvider {

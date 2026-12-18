@@ -9,6 +9,7 @@ describe('FusionPlusExhaustedReconcilerService', () => {
   };
   let inchService: {
     resumeSecretRevealPolling: jest.Mock;
+    reconcileExhaustedOrderStatus: jest.Mock;
   };
 
   beforeEach(() => {
@@ -21,6 +22,7 @@ describe('FusionPlusExhaustedReconcilerService', () => {
     };
     inchService = {
       resumeSecretRevealPolling: jest.fn(),
+      reconcileExhaustedOrderStatus: jest.fn().mockResolvedValue(false),
     };
 
     service = new FusionPlusExhaustedReconcilerService(
@@ -63,5 +65,50 @@ describe('FusionPlusExhaustedReconcilerService', () => {
       2,
       '0xsecond',
     );
+    expect(inchService.reconcileExhaustedOrderStatus).not.toHaveBeenCalled();
+  });
+
+  it('falls back to a status-only check when the secret state is gone', async () => {
+    exhaustedOrderService.findPendingSince.mockResolvedValue([
+      { txHash: '0xresumable' },
+      { txHash: '0xexpired' },
+    ]);
+    inchService.resumeSecretRevealPolling.mockImplementation((hash: string) =>
+      Promise.resolve(hash === '0xresumable'),
+    );
+
+    await service.poll();
+
+    expect(inchService.reconcileExhaustedOrderStatus).toHaveBeenCalledTimes(1);
+    expect(inchService.reconcileExhaustedOrderStatus).toHaveBeenCalledWith(
+      '0xexpired',
+    );
+  });
+
+  it('keeps processing other orders when one status check fails', async () => {
+    exhaustedOrderService.findPendingSince.mockResolvedValue([
+      { txHash: '0xfirst' },
+      { txHash: '0xsecond' },
+    ]);
+    inchService.resumeSecretRevealPolling.mockResolvedValue(false);
+    inchService.reconcileExhaustedOrderStatus
+      .mockRejectedValueOnce(new Error('provider unavailable'))
+      .mockResolvedValueOnce(true);
+
+    await service.poll();
+
+    expect(inchService.reconcileExhaustedOrderStatus).toHaveBeenCalledTimes(2);
+    expect(inchService.reconcileExhaustedOrderStatus).toHaveBeenNthCalledWith(
+      2,
+      '0xsecond',
+    );
+  });
+
+  it('runs every 30 minutes', () => {
+    const cronMetadata = Reflect.getMetadata(
+      'SCHEDULE_CRON_OPTIONS',
+      FusionPlusExhaustedReconcilerService.prototype.poll,
+    );
+    expect(cronMetadata?.cronTime).toBe('*/30 * * * *');
   });
 });

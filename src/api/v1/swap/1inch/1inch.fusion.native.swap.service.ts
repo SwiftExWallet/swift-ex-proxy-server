@@ -4,6 +4,7 @@ import {
   BadRequestException,
   NotFoundException,
   InternalServerErrorException,
+  OnModuleInit,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { ethers } from 'ethers';
@@ -25,7 +26,7 @@ import {
   OrderStatus as SingleChainOrderStatus,
 } from '@1inch/fusion-sdk';
 import { ConfirmSwapOrderDto } from '../dto/prepareTxDto';
-import { ChainId } from '../../common/enums/chain.enum';
+import { ChainId, swapProvider } from '../../common/enums/chain.enum';
 import { FusionPlusSwapQuoteDto } from '../dto/fusionPlusSwapQuote';
 import { RedisService } from '../../redis/redis.service';
 import { SwapOrderService } from '../../swapOrders/swapOrders.service';
@@ -72,9 +73,10 @@ const DEFAULT_FUSION_SECRET_STATE_TTL_SECONDS = 2 * 60 * 60;
 const FUSION_NATIVE_SECRET_POLL_INTERVAL_MS = 5_000;
 const DEFAULT_FUSION_NATIVE_SECRET_POLL_MAX_SCHEDULES = 1_440;
 const DEFAULT_FUSION_NATIVE_SECRET_POLL_MAX_PROVIDER_FAILURES = 5;
+const DEFAULT_PENDING_RECOVERY_WINDOW_MS = 2 * 60 * 60 * 1000;
 
 @Injectable()
-export class FusionNativeService {
+export class FusionNativeService implements OnModuleInit {
   private readonly logger = new Logger(FusionNativeService.name);
   private readonly oneInchUrls = resolveOneInchUrls(process.env);
   private readonly oneInchAllowedHosts = getOneInchAllowedHosts();
@@ -83,6 +85,8 @@ export class FusionNativeService {
   private crossChainSdk: CrossChainSDK;
   private fusionSdkMap = new Map<number, FusionSDK>();
   private readonly sourceRefreshTriggered = new Set<string>();
+  private readonly activeSubmissionLoops = new Set<string>();
+  private isRecoveringPendingOrders = false;
 
   private readonly CHAIN_ID_TO_ENV_NAME: Record<number, string> = {
     1: 'ETH',
@@ -102,6 +106,73 @@ export class FusionNativeService {
     private readonly portfolioService: PortfolioService,
   ) {
     this.initialize1InchSdks();
+  }
+
+  async onModuleInit(): Promise<void> {
+    await this.recoverPendingNativeOrders();
+  }
+
+  private getPendingRecoveryWindowMs(): number {
+    const configuredWindowMs = Number(process.env.PENDING_RECOVERY_WINDOW_MS);
+    return Number.isFinite(configuredWindowMs) && configuredWindowMs > 0
+      ? configuredWindowMs
+      : DEFAULT_PENDING_RECOVERY_WINDOW_MS;
+  }
+
+  /**
+   * Restart recovery: the submission loop lives in memory only, so resume it for
+   * native orders (stored by the app with provider ONEINCH_FUSION) that are still
+   * pending/refunding and still have secret state in Redis. ERC20 Fusion orders
+   * have no secret state and are skipped.
+   */
+  async recoverPendingNativeOrders(): Promise<void> {
+    if (this.isRecoveringPendingOrders) {
+      return;
+    }
+
+    this.isRecoveringPendingOrders = true;
+    try {
+      const since = new Date(Date.now() - this.getPendingRecoveryWindowMs());
+      const result = await this.swapOrderService.findByProviderAndStatusesSince(
+        swapProvider.ONEINCH_FUSION,
+        [SwapOrderStatus.PENDING, SwapOrderStatus.REFUNDING],
+        since,
+      );
+      if (!result.ok || !result.data.length) {
+        return;
+      }
+
+      for (const order of result.data) {
+        const hash = order.txHash;
+        if (this.activeSubmissionLoops.has(hash)) {
+          continue;
+        }
+
+        const secretState = await this.getSecretState(hash);
+        if (!secretState) {
+          continue;
+        }
+
+        const chainId: unknown =
+          ChainId[order.fromChain as keyof typeof ChainId];
+        if (typeof chainId !== 'number') {
+          this.logger.warn(
+            `[${hash}] native Fusion recovery skipped, unknown source chain ${order.fromChain}`,
+          );
+          continue;
+        }
+
+        this.logger.log(`[${hash}] resuming native Fusion submission loop`);
+        void this.startSecretSubmissionLoop(hash, chainId);
+      }
+    } catch (error) {
+      this.logger.error(
+        'Failed to recover pending native Fusion orders',
+        this.getErrorMessage(error),
+      );
+    } finally {
+      this.isRecoveringPendingOrders = false;
+    }
   }
 
   private getErrorMessage(err: unknown): unknown {
@@ -590,6 +661,13 @@ export class FusionNativeService {
   }
 
   private async startSecretSubmissionLoop(hash: string, chainId: number) {
+    // Guard against a second loop for the same order (restart recovery and
+    // confirmSwapOrder can both start one).
+    if (this.activeSubmissionLoops.has(hash)) {
+      this.logger.log(`[Loop] Already monitoring order ${hash}, skipping`);
+      return;
+    }
+    this.activeSubmissionLoops.add(hash);
     this.logger.log(`[Loop] Monitoring swap target states for order: ${hash}`);
     const maxSchedules = this.getSecretSubmissionMaxSchedules();
     const maxProviderFailures = this.getSecretSubmissionMaxProviderFailures();
@@ -719,7 +797,8 @@ export class FusionNativeService {
           if (
             status === CrossChainOrderStatus.Executed ||
             status === CrossChainOrderStatus.Expired ||
-            status === CrossChainOrderStatus.Refunded
+            status === CrossChainOrderStatus.Refunded ||
+            status === CrossChainOrderStatus.Cancelled
           ) {
             const orderStatusUpdate =
               await this.swapOrderService.updateOrderByHash({
@@ -781,6 +860,8 @@ export class FusionNativeService {
         `[Loop Error] Failure observed executing actions on ${hash}:`,
         error,
       );
+    } finally {
+      this.activeSubmissionLoops.delete(hash);
     }
   }
 }

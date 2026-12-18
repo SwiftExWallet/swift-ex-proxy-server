@@ -40,6 +40,8 @@ type UniswapSwapRoute = NonNullable<Awaited<ReturnType<AlphaRouter['route']>>>;
 
 const DEFAULT_UNISWAP_API_BASE_URL = 'https://trade-api.gateway.uniswap.org/v1';
 const UNISWAP_ALLOWED_HOSTS = ['trade-api.gateway.uniswap.org'];
+const ROUTER_SLIPPAGE_BPS = 50;
+const BPS_DENOMINATOR = 10_000;
 
 @Injectable()
 export class UniswapService {
@@ -256,7 +258,7 @@ export class UniswapService {
       const route = await this.withProviderControl('route', () =>
         router.route(amountIn, tokenOutput, TradeType.EXACT_INPUT, {
           recipient: recipient,
-          slippageTolerance: new Percent('50', '10000'), // 0.5%
+          slippageTolerance: new Percent(ROUTER_SLIPPAGE_BPS, BPS_DENOMINATOR), // 0.5%
           deadline: Math.floor(Date.now() / 1000) + 1800,
           type: SwapType.SWAP_ROUTER_02,
         }),
@@ -269,8 +271,8 @@ export class UniswapService {
         );
       }
       const outputSwapAmt = route.quote.toExact();
-      const slippage = 0.5;
-      const minimumReceived = (Number(outputSwapAmt) * (1 - slippage)).toFixed(
+      const minimumReceived = this.getMinimumReceived(
+        outputSwapAmt,
         Number(tokenOut.decimals),
       );
       const gasCostWei =
@@ -301,6 +303,10 @@ export class UniswapService {
       throwIfHttpException(e);
       throw createProviderBadRequestException(e);
     }
+  }
+  private getMinimumReceived(outputAmount: string, decimals: number): string {
+    const slippageFraction = ROUTER_SLIPPAGE_BPS / BPS_DENOMINATOR;
+    return (Number(outputAmount) * (1 - slippageFraction)).toFixed(decimals);
   }
 
   async buildSwapTx(
@@ -340,7 +346,9 @@ export class UniswapService {
           chainId: tokenIn.chainId,
           type: 2,
           maxFeePerGas: bumpEvmFee(fees.maxFeePerGas)?.toString(),
-          maxPriorityFeePerGas: bumpEvmFee(fees.maxPriorityFeePerGas)?.toString(),
+          maxPriorityFeePerGas: bumpEvmFee(
+            fees.maxPriorityFeePerGas,
+          )?.toString(),
           gasLimit: '76056',
         });
       }

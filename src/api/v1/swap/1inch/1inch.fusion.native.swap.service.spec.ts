@@ -6,7 +6,11 @@ import {
 } from '../../common/utils/encryption.util';
 import { SwapOrderStatus } from '../../common/enums/order.enum';
 import { ProviderErrorCode } from '../../common/utils/provider-error.util';
-import { SupportedWalletChain } from '../../common/enums/chain.enum';
+import {
+  ChainId,
+  SupportedWalletChain,
+  swapProvider,
+} from '../../common/enums/chain.enum';
 
 jest.mock('@1inch/cross-chain-sdk', () => ({
   Address: jest.fn(),
@@ -24,6 +28,7 @@ jest.mock('@1inch/cross-chain-sdk', () => ({
     Executed: 'Executed',
     Expired: 'Expired',
     Refunded: 'Refunded',
+    Cancelled: 'cancelled',
   },
   PresetEnum: { fast: 'fast' },
   SDK: jest.fn().mockImplementation(() => ({})),
@@ -48,6 +53,7 @@ describe('FusionNativeService secret state TTL', () => {
     updateOrderByHash: jest.Mock;
     findByTxHash: jest.Mock;
     findOrderByHashForVerifiedWallet: jest.Mock;
+    findByProviderAndStatusesSince: jest.Mock;
   };
   const verifiedWallet = (address: string) =>
     ({
@@ -88,6 +94,9 @@ describe('FusionNativeService secret state TTL', () => {
         ok: true,
         data: { txHash: 'order-hash' },
       }),
+      findByProviderAndStatusesSince: jest
+        .fn()
+        .mockResolvedValue({ ok: true, data: [] }),
     };
     firebaseNotificationService = {
       sendNotification: jest.fn().mockResolvedValue(undefined),
@@ -267,13 +276,17 @@ describe('FusionNativeService secret state TTL', () => {
     expect(waitForTransaction).toHaveBeenCalledWith('0xtxhash', 3);
   });
 
-  it('rejects native Fusion confirmation before Redis/provider work when the order is not owned', async () => {
+  // The ownership NotFound check is intentionally disabled in confirmSwapOrder,
+  // so an unowned order reaches Redis and is rejected only when it has no
+  // secret state; the provider is never touched.
+  it('rejects native Fusion confirmation without provider work when an unowned order has no secret state', async () => {
     const walletAddress = '0x1234567890123456789012345678901234567890';
     const getProvider = jest.spyOn(service, 'getProvider');
     swapOrderService.findOrderByHashForVerifiedWallet.mockResolvedValueOnce({
       ok: true,
       data: null,
     });
+    redisService.getKey.mockResolvedValueOnce(null);
 
     await expect(
       service.confirmSwapOrder(
@@ -286,8 +299,115 @@ describe('FusionNativeService secret state TTL', () => {
       ),
     ).rejects.toBeInstanceOf(NotFoundException);
 
-    expect(redisService.getKey).not.toHaveBeenCalled();
+    expect(redisService.getKey).toHaveBeenCalledWith(
+      'fusion_secrets:order-hash',
+    );
     expect(getProvider).not.toHaveBeenCalled();
+  });
+
+  describe('restart recovery', () => {
+    const singleChainState = () =>
+      encryptFusionSecretState({
+        secrets: [],
+        secretHashes: [],
+        hashLock: null,
+        submittedIdx: [],
+        isCrossChain: false,
+      });
+
+    it('resumes pending native orders that still have secret state', async () => {
+      swapOrderService.findByProviderAndStatusesSince.mockResolvedValueOnce({
+        ok: true,
+        data: [{ txHash: 'order-hash', fromChain: 'ETH' }],
+      });
+      redisService.getKey.mockResolvedValueOnce(singleChainState());
+      const startLoop = jest
+        .spyOn(service as any, 'startSecretSubmissionLoop')
+        .mockResolvedValue(undefined);
+
+      await service.onModuleInit();
+
+      expect(
+        swapOrderService.findByProviderAndStatusesSince,
+      ).toHaveBeenCalledWith(
+        swapProvider.ONEINCH_FUSION,
+        [SwapOrderStatus.PENDING, SwapOrderStatus.REFUNDING],
+        expect.any(Date),
+      );
+      expect(startLoop).toHaveBeenCalledWith('order-hash', ChainId.ETH);
+    });
+
+    it('skips orders without secret state (ERC20 Fusion) or with an unknown chain', async () => {
+      swapOrderService.findByProviderAndStatusesSince.mockResolvedValueOnce({
+        ok: true,
+        data: [
+          { txHash: 'erc20-order', fromChain: 'ETH' },
+          { txHash: 'unknown-chain-order', fromChain: 'NOPE' },
+        ],
+      });
+      redisService.getKey
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce(singleChainState());
+      const startLoop = jest
+        .spyOn(service as any, 'startSecretSubmissionLoop')
+        .mockResolvedValue(undefined);
+
+      await service.recoverPendingNativeOrders();
+
+      expect(startLoop).not.toHaveBeenCalled();
+    });
+
+    it('does not start a second loop for an order already being monitored', async () => {
+      jest.useFakeTimers();
+      redisService.getKey.mockResolvedValue(singleChainState());
+      const fusionSdk = {
+        getOrderStatus: jest.fn().mockResolvedValue({ status: 'Pending' }),
+      };
+      (service as any).fusionSdkMap.set(1, fusionSdk);
+
+      const first = (service as any).startSecretSubmissionLoop('order-hash', 1);
+      await (service as any).startSecretSubmissionLoop('order-hash', 1);
+
+      expect((service as any).activeSubmissionLoops.has('order-hash')).toBe(
+        true,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(fusionSdk.getOrderStatus).toHaveBeenCalledTimes(1);
+
+      redisService.getKey.mockResolvedValue(null);
+      await jest.runOnlyPendingTimersAsync();
+      await first;
+      expect((service as any).activeSubmissionLoops.has('order-hash')).toBe(
+        false,
+      );
+    });
+  });
+
+  it('finalizes cross-chain native orders that 1inch reports as cancelled', async () => {
+    redisService.getKey.mockResolvedValue(
+      encryptFusionSecretState({
+        secrets: ['0xsecret'],
+        secretHashes: ['0xhash'],
+        hashLock: {},
+        submittedIdx: [],
+        isCrossChain: true,
+      }),
+    );
+    (service as any).crossChainSdk = {
+      getReadyToAcceptSecretFills: jest.fn().mockResolvedValue({ fills: [] }),
+      getOrderStatus: jest.fn().mockResolvedValue({ status: 'cancelled' }),
+    };
+
+    await (service as any).startSecretSubmissionLoop('order-hash', 1);
+
+    expect(swapOrderService.updateOrderByHash).toHaveBeenCalledWith({
+      txHash: 'order-hash',
+      orderStatus: SwapOrderStatus.CANCELLED,
+    });
+    expect(redisService.delKey).toHaveBeenCalledWith(
+      'fusion_secrets:order-hash',
+    );
   });
 
   it('exhausts native Fusion monitoring after the configured max schedules', async () => {

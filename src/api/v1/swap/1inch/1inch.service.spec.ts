@@ -124,6 +124,7 @@ describe('InchService Fusion+ poller', () => {
       firebaseNotificationService as any,
       exhaustedOrderService as any,
       portfolioService as any,
+      {} as any,
     );
     (service as any).sdk = sdk;
   });
@@ -244,16 +245,16 @@ describe('InchService Fusion+ poller', () => {
     expect(firebaseNotificationService.sendNotification).not.toHaveBeenCalled();
   });
 
-  it('marks the order exhausted after five reschedules on poll failures', async () => {
+  it('marks the order exhausted after eight reschedules (~90s) on poll failures', async () => {
     sdk.getOrderStatus.mockRejectedValue(new Error('provider unavailable'));
 
     (service as any).startSecretRevealPoller(orderHash);
 
-    for (let i = 0; i < 6; i += 1) {
+    for (let i = 0; i < 9; i += 1) {
       await jest.runOnlyPendingTimersAsync();
     }
 
-    expect(sdk.getOrderStatus).toHaveBeenCalledTimes(6);
+    expect(sdk.getOrderStatus).toHaveBeenCalledTimes(9);
     expect(swapOrderService.updateOrderByHash).toHaveBeenCalledWith({
       txHash: orderHash,
       orderStatus: SwapOrderStatus.EXHAUSTED,
@@ -264,17 +265,17 @@ describe('InchService Fusion+ poller', () => {
     expect((service as any).activeSecretPollers.has(orderHash)).toBe(false);
   });
 
-  it('marks the order exhausted after five reschedules while still pending', async () => {
+  it('marks the order exhausted after eight reschedules (~90s) while still pending', async () => {
     sdk.getOrderStatus.mockResolvedValue({ status: SDKOrderStatus.Pending });
     sdk.getReadyToAcceptSecretFills.mockResolvedValue({ fills: [] });
 
     (service as any).startSecretRevealPoller(orderHash);
 
-    for (let i = 0; i < 6; i += 1) {
+    for (let i = 0; i < 9; i += 1) {
       await jest.runOnlyPendingTimersAsync();
     }
 
-    expect(sdk.getOrderStatus).toHaveBeenCalledTimes(6);
+    expect(sdk.getOrderStatus).toHaveBeenCalledTimes(9);
     expect(swapOrderService.updateOrderByHash).toHaveBeenCalledWith({
       txHash: orderHash,
       orderStatus: SwapOrderStatus.EXHAUSTED,
@@ -283,6 +284,123 @@ describe('InchService Fusion+ poller', () => {
       1,
     );
     expect((service as any).activeSecretPollers.has(orderHash)).toBe(false);
+  });
+
+  it('skips the DB update and notification when a resumed order re-exhausts', async () => {
+    swapOrderService.findByTxHash.mockResolvedValue({
+      ok: true,
+      data: {
+        ...updatedOrder,
+        _id: 'order-id',
+        status: SwapOrderStatus.EXHAUSTED,
+      },
+    });
+    sdk.getOrderStatus.mockResolvedValue({ status: SDKOrderStatus.Pending });
+    sdk.getReadyToAcceptSecretFills.mockResolvedValue({ fills: [] });
+
+    await service.resumeSecretRevealPolling(orderHash);
+
+    for (let i = 0; i < 9; i += 1) {
+      await jest.runOnlyPendingTimersAsync();
+    }
+
+    expect(sdk.getOrderStatus).toHaveBeenCalledTimes(9);
+    expect(swapOrderService.updateOrderByHash).not.toHaveBeenCalled();
+    expect(firebaseNotificationService.sendNotification).not.toHaveBeenCalled();
+    expect(exhaustedOrderService.upsertByTxHash).toHaveBeenCalledWith(
+      orderHash,
+      expect.objectContaining({ swapOrderId: 'order-id' }),
+    );
+    expect((service as any).activeSecretPollers.has(orderHash)).toBe(false);
+  });
+
+  it('still notifies on first exhaust when the order lookup fails', async () => {
+    swapOrderService.findByTxHash.mockResolvedValue({
+      ok: false,
+      error: new Error('db down'),
+    });
+    sdk.getOrderStatus.mockResolvedValue({ status: SDKOrderStatus.Pending });
+    sdk.getReadyToAcceptSecretFills.mockResolvedValue({ fills: [] });
+
+    (service as any).startSecretRevealPoller(orderHash);
+
+    for (let i = 0; i < 9; i += 1) {
+      await jest.runOnlyPendingTimersAsync();
+    }
+
+    expect(swapOrderService.updateOrderByHash).toHaveBeenCalledWith({
+      txHash: orderHash,
+      orderStatus: SwapOrderStatus.EXHAUSTED,
+    });
+    expect(firebaseNotificationService.sendNotification).toHaveBeenCalledTimes(
+      1,
+    );
+  });
+
+  describe('reconcileExhaustedOrderStatus', () => {
+    const mockDbStatus = (status: SwapOrderStatus) =>
+      swapOrderService.findByTxHash.mockResolvedValueOnce({
+        ok: true,
+        data: { ...updatedOrder, status },
+      });
+
+    it('finalizes an exhausted order when 1inch reports a final status', async () => {
+      mockDbStatus(SwapOrderStatus.EXHAUSTED);
+      sdk.getOrderStatus.mockResolvedValue({ status: SDKOrderStatus.Executed });
+
+      await expect(
+        service.reconcileExhaustedOrderStatus(orderHash),
+      ).resolves.toBe(true);
+
+      expect(swapOrderService.updateOrderByHash).toHaveBeenCalledWith({
+        txHash: orderHash,
+        orderStatus: SwapOrderStatus.EXECUTED,
+      });
+      expect(
+        firebaseNotificationService.sendNotification,
+      ).toHaveBeenCalledTimes(1);
+    });
+
+    it('does nothing when 1inch status is not final', async () => {
+      mockDbStatus(SwapOrderStatus.EXHAUSTED);
+      sdk.getOrderStatus.mockResolvedValue({ status: SDKOrderStatus.Pending });
+
+      await expect(
+        service.reconcileExhaustedOrderStatus(orderHash),
+      ).resolves.toBe(false);
+
+      expect(swapOrderService.updateOrderByHash).not.toHaveBeenCalled();
+      expect(
+        firebaseNotificationService.sendNotification,
+      ).not.toHaveBeenCalled();
+    });
+
+    it('skips without calling 1inch when the order is no longer exhausted', async () => {
+      mockDbStatus(SwapOrderStatus.EXECUTED);
+
+      await expect(
+        service.reconcileExhaustedOrderStatus(orderHash),
+      ).resolves.toBe(false);
+
+      expect(sdk.getOrderStatus).not.toHaveBeenCalled();
+      expect(swapOrderService.updateOrderByHash).not.toHaveBeenCalled();
+      expect(
+        firebaseNotificationService.sendNotification,
+      ).not.toHaveBeenCalled();
+    });
+
+    it('skips when the order cannot be loaded', async () => {
+      swapOrderService.findByTxHash.mockResolvedValueOnce({
+        ok: false,
+        error: new Error('db down'),
+      });
+
+      await expect(
+        service.reconcileExhaustedOrderStatus(orderHash),
+      ).resolves.toBe(false);
+
+      expect(sdk.getOrderStatus).not.toHaveBeenCalled();
+    });
   });
 
   it('resumes pending and refunding orders during startup recovery', async () => {

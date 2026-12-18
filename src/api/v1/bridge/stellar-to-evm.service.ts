@@ -271,22 +271,147 @@ export class StellarToEvmService {
     dto: CreateBridgeDto,
     data: CreateBridgeTransferData,
     respond: (transfer: BridgeTransfer) => BridgeTransfer,
+    retried = false,
   ): Promise<BridgeTransfer> {
     try {
       return respond(await this.repository.create(data));
     } catch (error: any) {
-      if (error?.code === 11000) {
-        const duplicate = await this.repository.findByIdempotencyKey(
-          dto.idempotencyKey as string,
-          dto.stellarAddress,
-        );
-        if (duplicate) return this.reuseIdempotent(duplicate, dto);
-        throw new ConflictException(
-          'The Stellar wallet already has an active bridge transfer.',
+      if (error?.code !== 11000) throw error;
+      const duplicate = await this.repository.findByIdempotencyKey(
+        dto.idempotencyKey as string,
+        dto.stellarAddress,
+      );
+      if (duplicate) return this.reuseIdempotent(duplicate, dto);
+      const blocking = await this.repository.findByActiveStellarKey(
+        dto.stellarAddress,
+      );
+      if (!retried && (!blocking || (await this.releaseIfExpired(blocking)))) {
+        return this.persistNew(dto, data, respond, true);
+      }
+      throw new ConflictException({
+        statusCode: 409,
+        error: 'Conflict',
+        message: 'The Stellar wallet already has an active bridge transfer.',
+        transferId: blocking?.id,
+        transferStatus: blocking?.status,
+      });
+    }
+  }
+
+  async cancel(id: string): Promise<BridgeTransfer> {
+    const owner = randomUUID();
+    const transfer = await this.repository.acquireLease(id, owner);
+    if (!transfer) {
+      const current = await this.repository.get(id);
+      if (current.status === BridgeStatus.FAILED)
+        return this.publicTransfer(current);
+      throw new ConflictException(
+        `Bridge transfer cannot be cancelled. Current status: ${current.status}`,
+      );
+    }
+    try {
+      if (!this.isUnsigned(transfer)) {
+        throw new BadRequestException(
+          `Bridge transfer can no longer be cancelled. Current status: ${transfer.status}`,
         );
       }
-      throw error;
+      return await this.settleUnsigned(
+        transfer,
+        owner,
+        'Cancelled before signing.',
+      );
+    } finally {
+      await this.repository.releaseLease(id, owner);
     }
+  }
+
+  private async releaseIfExpired(transfer: BridgeTransfer): Promise<boolean> {
+    if (!this.isUnsigned(transfer) || !this.isSigningExpired(transfer))
+      return false;
+    try {
+      const result = await this.withLease(transfer.id, (leased, owner) =>
+        this.isUnsigned(leased) && this.isSigningExpired(leased)
+          ? this.settleUnsigned(
+              leased,
+              owner,
+              'Stellar signing request expired before it was signed.',
+            )
+          : Promise.resolve(this.publicTransfer(leased)),
+      );
+      return result.status === BridgeStatus.FAILED;
+    } catch (error: any) {
+      this.logger.warn(
+        `Expire unsigned ${transfer.id}: ${error?.message ?? error}`,
+      );
+      return false;
+    }
+  }
+
+  private isAbandonedBurn(transfer: BridgeTransfer, hash: string): boolean {
+    if (
+      transfer.status !== BridgeStatus.FAILED ||
+      transfer.sourceTxHash ||
+      !transfer.stellarUnsignedXdr
+    )
+      return false;
+    try {
+      return this.stellar.transactionHash(transfer.stellarUnsignedXdr) === hash;
+    } catch {
+      return false;
+    }
+  }
+
+  private isUnsigned(transfer: BridgeTransfer): boolean {
+    return (
+      [
+        BridgeStatus.APPROVAL_SIGNATURE_REQUIRED,
+        BridgeStatus.BURN_SIGNATURE_REQUIRED,
+      ].includes(transfer.status) && !transfer.sourceTxHash
+    );
+  }
+
+  private isSigningExpired(transfer: BridgeTransfer): boolean {
+    if (!transfer.stellarUnsignedXdr) return true;
+    try {
+      return this.stellar.isExpired(transfer.stellarUnsignedXdr);
+    } catch (error: any) {
+      this.logger.warn(
+        `Unreadable unsigned XDR ${transfer.id}: ${error?.message ?? error}`,
+      );
+      return false;
+    }
+  }
+
+  private async settleUnsigned(
+    transfer: BridgeTransfer,
+    owner: string,
+    reason: string,
+  ): Promise<BridgeTransfer> {
+    if (
+      transfer.status === BridgeStatus.BURN_SIGNATURE_REQUIRED &&
+      transfer.stellarUnsignedXdr
+    ) {
+      const hash = this.stellar.transactionHash(transfer.stellarUnsignedXdr);
+      const result = await this.stellar.getTransaction(hash);
+      if (result.status === StellarSdk.rpc.Api.GetTransactionStatus.SUCCESS) {
+        await this.repository.updateLeased(transfer.id, owner, {
+          status: BridgeStatus.SOURCE_PENDING,
+          sourceTxHash: hash,
+          error: null,
+        });
+        throw new ConflictException(
+          'The Stellar burn was already submitted; the bridge transfer is continuing.',
+        );
+      }
+    }
+    return this.publicTransfer(
+      await this.repository.updateLeased(transfer.id, owner, {
+        status: BridgeStatus.FAILED,
+        activeStellarKey: null,
+        notifiedAt: new Date(),
+        error: reason,
+      }),
+    );
   }
 
   async submitStellarSignature(
@@ -394,7 +519,8 @@ export class StellarToEvmService {
     if (!transfer) throw new BadRequestException('Bridge transfer not found.');
     if (
       ![BridgeStatus.BURN_SIGNATURE_REQUIRED, BridgeStatus.SOURCE_PENDING,
-      BridgeStatus.ATTESTATION_PENDING].includes(transfer.status)
+      BridgeStatus.ATTESTATION_PENDING].includes(transfer.status) &&
+      !this.isAbandonedBurn(transfer, hash)
     ) {
       throw new BadRequestException(
         `Transfer cannot resume from a source transaction in status: ${transfer.status}`,
@@ -414,6 +540,9 @@ export class StellarToEvmService {
         message: event.message,
         status: BridgeStatus.ATTESTATION_PENDING,
         error: null,
+        ...(transfer.status === BridgeStatus.FAILED
+          ? { notifiedAt: null }
+          : {}),
       }),
     );
   }
@@ -440,6 +569,9 @@ export class StellarToEvmService {
         BridgeStatus.MINT_SIGNATURE_REQUIRED,
       ].includes(current.status)
     ) {
+      if (await this.releaseIfExpired(current)) {
+        return this.publicTransfer(await this.repository.get(id));
+      }
       return this.signingTransfer(current);
     }
     return this.withLease(id, (transfer, owner) =>
@@ -455,6 +587,10 @@ export class StellarToEvmService {
       } catch (error: any) {
         this.logger.warn(`Recovery ${transfer.id}: ${error?.message ?? error}`);
       }
+    }
+    const cutoff = new Date(Date.now() - 300_000);
+    for (const transfer of await this.repository.findStaleUnsigned(cutoff)) {
+      await this.releaseIfExpired(transfer);
     }
   }
 

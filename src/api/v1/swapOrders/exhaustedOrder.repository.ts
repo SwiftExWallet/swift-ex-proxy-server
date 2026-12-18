@@ -30,7 +30,7 @@ export class ExhaustedOrderRepository {
   ): Promise<void> {
     await this.model.findOneAndUpdate(
       { txHash },
-      { txHash, exhaustedAt: new Date(), ...data },
+      { $set: { txHash, ...data }, $setOnInsert: { exhaustedAt: new Date() } },
       { upsert: true },
     );
   }

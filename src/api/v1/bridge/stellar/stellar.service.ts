@@ -561,6 +561,10 @@ export class StellarService {
     return maxTime > 0 && maxTime <= Math.floor(Date.now() / 1000);
   }
 
+  transactionHash(xdr: string): string {
+    return Buffer.from(this.parse(xdr).hash()).toString('hex');
+  }
+
   verifySignedXdr(
     unsignedXdr: string,
     signedXdr: string,

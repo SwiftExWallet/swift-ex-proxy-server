@@ -497,6 +497,16 @@ export class BridgeService {
     );
   }
 
+  async cancel(id: string): Promise<BridgeTransfer> {
+    const transfer = await this.bridgeRepository.findById(id);
+    if (transfer?.direction !== BridgeDirection.STELLAR_TO_EVM) {
+      throw new BadRequestException(
+        'Only Stellar source bridge transfers can be cancelled.',
+      );
+    }
+    return this.stellarToEvm.cancel(id);
+  }
+
   async submitSourceTx(id: string, txHash: string): Promise<BridgeTransfer> {
     const direction = await this.bridgeRepository.findById(id);
     if (direction?.direction === BridgeDirection.STELLAR_TO_EVM) {

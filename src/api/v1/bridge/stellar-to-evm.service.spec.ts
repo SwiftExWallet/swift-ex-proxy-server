@@ -1,4 +1,4 @@
-import { ConflictException } from '@nestjs/common';
+import { BadRequestException, ConflictException } from '@nestjs/common';
 import { Keypair, StrKey } from '@stellar/stellar-sdk';
 import { StellarToEvmService } from './stellar-to-evm.service';
 import { BridgeDirection } from './types/bridge-direction.type';
@@ -87,6 +87,7 @@ describe('StellarToEvmService recovery', () => {
       }),
       findByIdempotencyKey: jest.fn().mockResolvedValue(null),
       findRecoverable: jest.fn().mockResolvedValue([]),
+      findStaleUnsigned: jest.fn().mockResolvedValue([]),
     };
     stellar = {
       getTransaction: jest.fn(),
@@ -448,5 +449,210 @@ describe('StellarToEvmService forwarded (mainnet router) flow', () => {
       current.messageNonce,
       'arbitrum',
     );
+  });
+});
+
+describe('StellarToEvmService abandoned unsigned transfers', () => {
+  const PUBLIC = 'Public Global Stellar Network ; September 2015';
+  const router = StrKey.encodeContract(Buffer.alloc(32, 5));
+  const env = {
+    ARBITRUM_ROUTER_ADDRESS: '0xa96dbed64b4743f90781bfcd14dbb8f58f06ad20',
+    ARBITRUM_USDC_ADDRESS: '0xaf88d065e77c8cC2239327C5EDb3A432268e5831',
+    ARBITRUM_TOKEN_MESSENGER_V2_ADDRESS:
+      '0x28b5a0e9C621a5BadaA536219b3a228C8168cf5d',
+    ARBITRUM_MESSAGE_TRANSMITTER_V2_ADDRESS:
+      '0x81D40F21F12A8F0E3252Bccb954D722d4c464B64',
+  };
+  const burnHash = 'cd'.repeat(32);
+  let docs: Record<string, any>;
+  let repository: any;
+  let stellar: any;
+  let service: StellarToEvmService;
+
+  const blocking = (patch: Record<string, unknown> = {}) => {
+    docs.old = {
+      id: 'old',
+      direction: BridgeDirection.STELLAR_TO_EVM,
+      evmAddress,
+      stellarAddress,
+      amount: '10',
+      amountRaw: '10000000',
+      status: BridgeStatus.BURN_SIGNATURE_REQUIRED,
+      stellarUnsignedXdr: 'old-burn-xdr',
+      sourceTxHash: null,
+      activeStellarKey: stellarAddress,
+      ...patch,
+    };
+  };
+
+  const request = (key = 'mobile-key-new') => ({
+    direction: BridgeDirection.STELLAR_TO_EVM,
+    evmAddress,
+    stellarAddress,
+    amount: '10',
+    fast: false,
+    idempotencyKey: key,
+  });
+
+  beforeEach(() => {
+    Object.assign(process.env, env);
+    docs = {};
+    const lockHolder = () =>
+      Object.values(docs).find((d) => d.activeStellarKey === stellarAddress);
+    repository = {
+      get: jest.fn((id) => Promise.resolve(structuredClone(docs[id]))),
+      findById: jest.fn((id) => Promise.resolve(structuredClone(docs[id]))),
+      create: jest.fn((data) => {
+        if (lockHolder())
+          return Promise.reject(Object.assign(new Error('dup'), { code: 11000 }));
+        docs.new = { id: 'new', ...data };
+        return Promise.resolve(structuredClone(docs.new));
+      }),
+      acquireLease: jest.fn((id, owner) =>
+        Promise.resolve({ ...structuredClone(docs[id]), leaseOwner: owner }),
+      ),
+      releaseLease: jest.fn().mockResolvedValue(undefined),
+      updateLeased: jest.fn((id, _owner, patch) => {
+        docs[id] = { ...docs[id], ...patch };
+        return Promise.resolve(structuredClone(docs[id]));
+      }),
+      update: jest.fn((id, patch) => {
+        docs[id] = { ...docs[id], ...patch };
+        return Promise.resolve(structuredClone(docs[id]));
+      }),
+      findByIdempotencyKey: jest.fn().mockResolvedValue(null),
+      findByActiveStellarKey: jest.fn(() =>
+        Promise.resolve(structuredClone(lockHolder() ?? null)),
+      ),
+      findRecoverable: jest.fn().mockResolvedValue([]),
+      findStaleUnsigned: jest.fn(() =>
+        Promise.resolve(Object.values(docs).filter((d) => d.activeStellarKey)),
+      ),
+    };
+    stellar = {
+      network: PUBLIC,
+      validateAddress: jest.fn(),
+      balanceRaw: jest.fn().mockResolvedValue(1_000_000_000n),
+      routerQuote: jest.fn().mockResolvedValue({
+        fee: 300_000n,
+        net: 99_700_000n,
+        feeBps: 30,
+        minAmount: 10_000_000n,
+      }),
+      buildRouterForwardedBurnTransaction: jest.fn().mockResolvedValue('burn-xdr'),
+      swiftExRouterAddress: router,
+      tokenMessengerAddress: tokenMessenger,
+      messageTransmitterAddress: messageTransmitter,
+      usdcContractAddress: usdc,
+      isExpired: jest.fn().mockReturnValue(true),
+      transactionHash: jest.fn().mockReturnValue(burnHash),
+      getTransaction: jest.fn().mockResolvedValue({ status: 'NOT_FOUND' }),
+      verifyBurnEvents: jest.fn().mockReturnValue({ message: '0xmsg' }),
+    };
+    const circle = {
+      getStellarForwardFee: jest.fn().mockResolvedValue(66_514n),
+      getStellarAttestation: jest.fn(),
+    };
+    service = new StellarToEvmService(
+      repository,
+      stellar,
+      { isMessageReceived: jest.fn() } as any,
+      circle as any,
+    );
+  });
+  afterEach(() => {
+    for (const key of Object.keys(env)) delete process.env[key];
+  });
+
+  it('fails an expired unsigned transfer that blocks the wallet and creates the new one', async () => {
+    blocking();
+    await expect(service.create(request() as any)).resolves.toMatchObject({
+      id: 'new',
+      status: BridgeStatus.BURN_SIGNATURE_REQUIRED,
+    });
+    expect(docs.old).toMatchObject({
+      status: BridgeStatus.FAILED,
+      activeStellarKey: null,
+    });
+    expect(docs.old.notifiedAt).toBeInstanceOf(Date);
+  });
+
+  it('keeps the 409 with the blocking transfer id while its XDR is still signable', async () => {
+    blocking();
+    stellar.isExpired.mockReturnValue(false);
+    await expect(service.create(request() as any)).rejects.toMatchObject({
+      status: 409,
+      response: { transferId: 'old', transferStatus: 'BURN_SIGNATURE_REQUIRED' },
+    });
+    expect(docs.old.activeStellarKey).toBe(stellarAddress);
+  });
+
+  it('never releases a transfer whose burn is already submitted', async () => {
+    blocking({ status: BridgeStatus.SOURCE_PENDING, sourceTxHash: burnHash });
+    await expect(service.create(request() as any)).rejects.toBeInstanceOf(
+      ConflictException,
+    );
+    expect(docs.old.status).toBe(BridgeStatus.SOURCE_PENDING);
+    expect(stellar.getTransaction).not.toHaveBeenCalled();
+  });
+
+  it('resumes instead of failing when the expired burn landed on-chain', async () => {
+    blocking();
+    stellar.getTransaction.mockResolvedValue({ status: 'SUCCESS' });
+    await expect(service.create(request() as any)).rejects.toBeInstanceOf(
+      ConflictException,
+    );
+    expect(docs.old).toMatchObject({
+      status: BridgeStatus.SOURCE_PENDING,
+      sourceTxHash: burnHash,
+      activeStellarKey: stellarAddress,
+    });
+  });
+
+  it('cancels an unexpired unsigned transfer on request', async () => {
+    blocking({ status: BridgeStatus.APPROVAL_SIGNATURE_REQUIRED });
+    stellar.isExpired.mockReturnValue(false);
+    await expect(service.cancel('old')).resolves.toMatchObject({
+      status: BridgeStatus.FAILED,
+      error: 'Cancelled before signing.',
+    });
+    expect(docs.old.activeStellarKey).toBeNull();
+    expect(stellar.getTransaction).not.toHaveBeenCalled();
+  });
+
+  it('refuses to cancel once the burn is in flight', async () => {
+    blocking({ status: BridgeStatus.ATTESTATION_PENDING, sourceTxHash: burnHash });
+    await expect(service.cancel('old')).rejects.toBeInstanceOf(
+      BadRequestException,
+    );
+    expect(docs.old.activeStellarKey).toBe(stellarAddress);
+  });
+
+  it('expires stale unsigned transfers from the status poll and the recovery cron', async () => {
+    blocking();
+    await expect(service.status('old')).resolves.toMatchObject({
+      status: BridgeStatus.FAILED,
+    });
+    blocking({ id: 'old' });
+    await service.recover();
+    expect(docs.old).toMatchObject({
+      status: BridgeStatus.FAILED,
+      activeStellarKey: null,
+    });
+  });
+
+  it('lets a cancelled transfer resume when exactly its burn envelope shows up', async () => {
+    blocking();
+    await service.cancel('old');
+    stellar.getTransaction.mockResolvedValue({ status: 'SUCCESS' });
+    jest.spyOn(service as any, 'expectedBurn').mockReturnValue({});
+    await expect(service.submitSourceTx('old', 'ee'.repeat(32))).rejects.toThrow(
+      /cannot resume/,
+    );
+    await expect(service.submitSourceTx('old', burnHash)).resolves.toMatchObject({
+      status: BridgeStatus.ATTESTATION_PENDING,
+      sourceTxHash: burnHash,
+    });
+    expect(docs.old.notifiedAt).toBeNull();
   });
 });

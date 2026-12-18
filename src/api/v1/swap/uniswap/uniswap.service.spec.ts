@@ -152,6 +152,11 @@ describe('UniswapService', () => {
     },
   );
 
+  it('quotes minimum received with 0.5% slippage, matching the router tolerance', () => {
+    expect((service as any).getMinimumReceived('100', 6)).toBe('99.500000');
+    expect((service as any).getMinimumReceived('2', 2)).toBe('1.99');
+  });
+
   it('approves exactly the swap input amount, not an unlimited allowance', async () => {
     (JsonRpcProvider as unknown as jest.Mock).mockImplementation(() => ({
       getTransactionCount: jest.fn().mockResolvedValue(7),
@@ -208,7 +213,10 @@ describe('UniswapService', () => {
     expect(send).toHaveBeenCalledWith('eth_maxPriorityFeePerGas', []);
     txs.forEach((tx) => {
       // (2 * 20000000 + 0) * 1.2 = 48000000 wei, within 3x of a 20000000 network price.
-      expect(tx).toMatchObject({ maxFeePerGas: '48000000', maxPriorityFeePerGas: '0' });
+      expect(tx).toMatchObject({
+        maxFeePerGas: '48000000',
+        maxPriorityFeePerGas: '0',
+      });
     });
   });
 

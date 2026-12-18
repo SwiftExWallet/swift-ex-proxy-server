@@ -30,6 +30,12 @@ export class BridgeController {
     return this.bridge.create(body, req.device);
   }
 
+  @Post(':id/cancel')
+  async cancel(@Req() req: any, @Param('id') id: string) {
+    await this.bridge.assertAccess(id, req.wallet);
+    return this.bridge.cancel(id);
+  }
+
   @Post(':id/evm-signature')
   async submitEvmSignature(
     @Req() req: any,

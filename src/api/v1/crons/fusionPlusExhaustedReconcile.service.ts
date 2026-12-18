@@ -18,7 +18,7 @@ export class FusionPlusExhaustedReconcilerService {
     private readonly inchService: InchService,
   ) {}
 
-  @Cron('0 */4 * * *', { name: 'fusion-plus-exhausted-reconciler' })
+  @Cron('*/30 * * * *', { name: 'fusion-plus-exhausted-reconciler' })
   async poll(): Promise<void> {
     if (this.isRunning) {
       this.logger.warn(
@@ -46,8 +46,9 @@ export class FusionPlusExhaustedReconcilerService {
           );
           if (!resumed) {
             this.logger.warn(
-              `[${order.txHash}] fusion+ reconciliation could not resume (no secret state in redis)`,
+              `[${order.txHash}] fusion+ reconciliation could not resume (no secret state in redis), checking status only`,
             );
+            await this.inchService.reconcileExhaustedOrderStatus(order.txHash);
           }
         } catch (err) {
           this.logger.error(

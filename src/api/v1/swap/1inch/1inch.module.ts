@@ -8,9 +8,10 @@ import { FirebaseNotificationService } from '../../notification/firebase/notific
 import { CustomNotificationOriginGuard } from '../../common/guard/custom-notification-origin.guard';
 import { PortfolioModule } from '../../portfolio/portfolio.module';
 import { FusionPlusExhaustedReconcilerService } from '../../crons/fusionPlusExhaustedReconcile.service';
+import { ProviderModule } from '../../provider/provider.module';
 
 @Module({
-  imports: [SwapOrdersModule, RedisModule, PortfolioModule],
+  imports: [SwapOrdersModule, RedisModule, PortfolioModule, ProviderModule],
   providers: [
     InchService,
     FusionNativeService,

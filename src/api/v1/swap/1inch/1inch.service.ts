@@ -16,6 +16,7 @@ import { SwapOrderStatus } from '../../common/enums/order.enum';
 import { SwapOrderService } from '../../swapOrders/swapOrders.service';
 import axios, { AxiosRequestConfig } from 'axios';
 import { FusionOrderDto } from '../dto/fusionOrder';
+import { FusionPermit2PrepareDto } from '../dto/fusionPermit2.dto';
 import { SubmitOrderDto } from '../dto/submitOrder';
 import { FusionPlusSwapQuoteDto } from '../dto/fusionPlusSwapQuote';
 import { FusionPlusOrderDto } from '../dto/fusionPlusOrder';
@@ -60,6 +61,32 @@ import {
   OneInchUrls,
   resolveOneInchUrls,
 } from '../../common/config/one-inch-url.config';
+import { ProviderService } from '../../provider/provider.service';
+import { ETH_ERC20_ABI } from '../../common/abi/eth';
+import {
+  ERC20_APPROVE_ABI,
+  NATIVE_TOKEN_ADDRESS,
+  PERMIT2_ABI,
+  PERMIT2_ADDRESS,
+  PERMIT2_SPENDER,
+  PermitSingleValues,
+  buildPermitSingleTypedData,
+  encodePermit2Permit,
+  verifyPermit2Signature,
+} from './permit2';
+import {
+  Eip2612Values,
+  buildEip2612TypedData,
+  encodeEip2612Permit,
+  readEip2612Domain,
+  readEip2612Nonce,
+  verifyEip2612Signature,
+} from './eip2612';
+
+const EIP2612_VALIDITY_SEC = 30n * 60n;
+const EIP2612_MAX_VALIDITY_SEC = 60n * 60n;
+const PERMIT2_VALIDITY_SEC = 30n * 60n;
+const PERMIT2_MIN_REMAINING_SEC = 10n * 60n;
 
 interface RedisOrderSecretState {
   secrets: string[];
@@ -76,7 +103,7 @@ interface ParsedRedisOrderSecretState {
 const SECRET_POLL_INTERVAL_MS = 10_000;
 const SECRET_POLL_RETRY_STEP_MS = 10_000;
 const SECRET_POLL_MAX_RETRY_DELAY_MS = 5 * 60 * 1000;
-const SECRET_POLL_MAX_RESCHEDULES = 5;
+const SECRET_POLL_MAX_RESCHEDULES = 8;
 const PENDING_RECOVERY_WINDOW_MS = 2 * 60 * 60 * 1000;
 const DEFAULT_FUSION_SECRET_STATE_TTL_SECONDS = 2 * 60 * 60;
 
@@ -109,6 +136,7 @@ export class InchService implements OnModuleInit {
     private readonly firebaseNotificationService: FirebaseNotificationService,
     private readonly exhaustedOrderService: ExhaustedOrderService,
     private readonly portfolioService: PortfolioService,
+    private readonly providerService: ProviderService,
   ) {
     this.sdk = new SDK({
       url: validateProviderUrl(this.oneInchUrls.fusionPlusSdk, {
@@ -350,11 +378,21 @@ export class InchService implements OnModuleInit {
       : fusionOrder;
     const { quote, tokenIn, tokenOut, amount, walletAddress, chain } =
       verifiedFusionOrder;
+    const usePermit2 = verifiedFusionOrder.usePermit2 === true;
+    if (usePermit2 && verifiedFusionOrder.eip2612) {
+      throw new BadRequestException('Use either Permit2 or an EIP-2612 permit');
+    }
+    const permit = usePermit2
+      ? this.fusionPermit2Permit(verifiedFusionOrder)
+      : verifiedFusionOrder.eip2612
+        ? await this.fusionEip2612Permit(verifiedFusionOrder)
+        : undefined;
     const config: AxiosRequestConfig = {
       headers: { Authorization: `Bearer ${process.env.INCH_API_KEY}` },
       params: {
         fee: 0,
-        isPermit2: false,
+        isPermit2: usePermit2,
+        ...(permit ? { permit } : {}),
         additionalAuctionStartDelay: 30,
         walletAddress,
         amount,
@@ -372,6 +410,196 @@ export class InchService implements OnModuleInit {
     } catch (error) {
       throw createProviderBadRequestException(error);
     }
+  }
+
+  private async fusionEip2612Permit(order: FusionOrderDto): Promise<string> {
+    const p = order.eip2612!;
+    if (order.tokenIn.toLowerCase() === NATIVE_TOKEN_ADDRESS.toLowerCase()) {
+      throw new BadRequestException('A permit does not apply to native tokens');
+    }
+    if (!order.walletAddress) {
+      throw new BadRequestException('walletAddress is required for a permit');
+    }
+    const values: Eip2612Values = {
+      owner: order.walletAddress,
+      value: BigInt(p.value),
+      nonce: BigInt(p.nonce),
+      deadline: BigInt(p.deadline),
+    };
+    if (values.value !== BigInt(order.amount)) {
+      throw new BadRequestException('Permit amount does not match the order');
+    }
+    const now = BigInt(Math.floor(Date.now() / 1000));
+    if (values.deadline <= now + 60n) {
+      throw new BadRequestException('Permit signature has expired');
+    }
+    if (values.deadline > now + EIP2612_MAX_VALIDITY_SEC) {
+      throw new BadRequestException('Permit lasts too long');
+    }
+    const chainId = Number(ChainId[order.chain]);
+    let domain: Awaited<ReturnType<typeof readEip2612Domain>>;
+    let nonce: bigint | null;
+    try {
+      const provider = this.providerService.getProviderForChainId(chainId);
+      [domain, nonce] = await Promise.all([
+        readEip2612Domain(provider, order.tokenIn, chainId),
+        readEip2612Nonce(provider, order.tokenIn, order.walletAddress),
+      ]);
+    } catch (error) {
+      throw createProviderBadRequestException(error);
+    }
+    if (!domain || nonce == null) {
+      throw new BadRequestException('This token does not support permits');
+    }
+    if (nonce !== values.nonce) {
+      throw new BadRequestException('Permit nonce is stale, please try again');
+    }
+    verifyEip2612Signature(domain, values, p.signature);
+    return encodeEip2612Permit(values, p.signature);
+  }
+
+  async prepareFusionPermit2(
+    dto: FusionPermit2PrepareDto,
+    verifiedWallet?: Wallet,
+  ) {
+    const verified = verifiedWallet
+      ? withExplicitVerifiedWalletAddress(
+          dto,
+          verifiedWallet,
+          'walletAddress',
+          resolveWalletChain(dto.chain),
+        )
+      : dto;
+    const { chain, tokenIn, amount, walletAddress } = verified;
+    if (!walletAddress) {
+      throw new BadRequestException('walletAddress is required');
+    }
+    if (tokenIn.toLowerCase() === NATIVE_TOKEN_ADDRESS.toLowerCase()) {
+      return { mode: 'native' as const };
+    }
+    const needed = BigInt(amount);
+    if (needed <= 0n) {
+      throw new BadRequestException('amount must be positive');
+    }
+    const chainId = Number(ChainId[chain]);
+    const token = ethers.getAddress(tokenIn);
+    const owner = ethers.getAddress(walletAddress);
+
+    try {
+      const provider = this.providerService.getProviderForChainId(chainId);
+      const erc20 = new ethers.Contract(token, ETH_ERC20_ABI, provider);
+      const [routerAllowance, permit2Code, permit2TokenAllowance] =
+        await Promise.all([
+          withProviderControls('1inch:permit2:router-allowance', () =>
+            erc20.allowance(owner, PERMIT2_SPENDER),
+          ),
+          withProviderControls('1inch:permit2:code', () =>
+            provider.getCode(PERMIT2_ADDRESS),
+          ),
+          withProviderControls('1inch:permit2:token-allowance', () =>
+            erc20.allowance(owner, PERMIT2_ADDRESS),
+          ),
+        ]);
+      if (BigInt(routerAllowance) >= needed) {
+        return { mode: 'router' as const };
+      }
+
+      const [domain, permitNonce] = await Promise.all([
+        readEip2612Domain(provider, token, chainId),
+        readEip2612Nonce(provider, token, owner),
+      ]);
+      if (domain && permitNonce != null) {
+        const deadline =
+          BigInt(Math.floor(Date.now() / 1000)) + EIP2612_VALIDITY_SEC;
+        return {
+          mode: 'eip2612' as const,
+          typedData: buildEip2612TypedData(domain, {
+            owner,
+            value: needed,
+            nonce: permitNonce,
+            deadline,
+          }),
+        };
+      }
+      if (permit2Code === '0x') {
+        return { mode: 'router' as const };
+      }
+      if (BigInt(permit2TokenAllowance) < needed) {
+        const data = new ethers.Interface(
+          ERC20_APPROVE_ABI,
+        ).encodeFunctionData('approve', [PERMIT2_ADDRESS, needed]);
+        return {
+          mode: 'approve' as const,
+          approveTx: { to: token, data, value: '0' },
+        };
+      }
+
+      const permit2 = new ethers.Contract(PERMIT2_ADDRESS, PERMIT2_ABI, provider);
+      const [allowed, expiration, nonce] = await withProviderControls(
+        '1inch:permit2:allowance',
+        () => permit2.allowance(owner, token, PERMIT2_SPENDER),
+      );
+      const now = BigInt(Math.floor(Date.now() / 1000));
+      if (
+        BigInt(allowed) >= needed &&
+        BigInt(expiration) > now + PERMIT2_MIN_REMAINING_SEC
+      ) {
+        return { mode: 'permit2' as const, signatureRequired: false };
+      }
+      const deadline = now + PERMIT2_VALIDITY_SEC;
+      return {
+        mode: 'permit2' as const,
+        signatureRequired: true,
+        typedData: buildPermitSingleTypedData(chainId, {
+          token,
+          amount: needed,
+          expiration: deadline,
+          nonce: BigInt(nonce),
+          sigDeadline: deadline,
+        }),
+      };
+    } catch (error) {
+      if (error instanceof BadRequestException) throw error;
+      throw createProviderBadRequestException(error);
+    }
+  }
+
+  private fusionPermit2Permit(order: FusionOrderDto): string | undefined {
+    if (order.tokenIn.toLowerCase() === NATIVE_TOKEN_ADDRESS.toLowerCase()) {
+      throw new BadRequestException('Permit2 does not apply to native tokens');
+    }
+    if (!order.permit2) return undefined;
+    if (!order.walletAddress) {
+      throw new BadRequestException('walletAddress is required for Permit2');
+    }
+    const values: PermitSingleValues = {
+      token: order.tokenIn,
+      amount: BigInt(order.permit2.amount),
+      expiration: BigInt(order.permit2.expiration),
+      nonce: BigInt(order.permit2.nonce),
+      sigDeadline: BigInt(order.permit2.sigDeadline),
+    };
+    const now = BigInt(Math.floor(Date.now() / 1000));
+    if (values.amount < BigInt(order.amount)) {
+      throw new BadRequestException('Permit2 amount is below the order amount');
+    }
+    if (
+      values.sigDeadline <= now + 60n ||
+      values.expiration <= now + 60n
+    ) {
+      throw new BadRequestException('Permit2 signature has expired');
+    }
+    verifyPermit2Signature(
+      Number(ChainId[order.chain]),
+      order.walletAddress,
+      values,
+      order.permit2.signature,
+    );
+    return encodePermit2Permit(
+      order.walletAddress,
+      values,
+      order.permit2.signature,
+    );
   }
 
   async buildFusionPlusOrder(
@@ -646,10 +874,21 @@ export class InchService implements OnModuleInit {
 
   private async exhaustSecretRevealPoller(orderHash: string): Promise<boolean> {
     try {
-      const orderStatusUpdate = await this.updateOrderStatusAndNotify(
-        orderHash,
-        SwapOrderStatus.EXHAUSTED,
-      );
+      const existing = await this.swapOrderService.findByTxHash(orderHash);
+      const alreadyExhausted =
+        existing.ok && existing.data?.status === SwapOrderStatus.EXHAUSTED;
+
+      const orderStatusUpdate = alreadyExhausted
+        ? existing.data
+        : await this.updateOrderStatusAndNotify(
+            orderHash,
+            SwapOrderStatus.EXHAUSTED,
+          );
+      if (alreadyExhausted) {
+        this.logger.log(
+          `[${orderHash}] fusion+ poller re-exhausted, notification skipped`,
+        );
+      }
       this.stopSecretRevealPoller(orderHash);
       await this.saveExhaustedForReconciliation(orderHash, orderStatusUpdate);
       this.stopSecretRevealPoller(orderHash);
@@ -701,6 +940,45 @@ export class InchService implements OnModuleInit {
     );
     this.secretPollReschedules.delete(orderHash);
     this.startSecretRevealPoller(orderHash);
+    return true;
+  }
+
+  async reconcileExhaustedOrderStatus(orderHash: string): Promise<boolean> {
+    const result = await this.swapOrderService.findByTxHash(orderHash);
+    if (!result.ok || !result.data) {
+      this.logger.warn(
+        `[${orderHash}] fusion+ reconciliation could not load order`,
+      );
+      return false;
+    }
+
+    if (result.data.status !== SwapOrderStatus.EXHAUSTED) {
+      this.logger.debug(
+        `[${orderHash}] fusion+ reconciliation skipped, order status is ${result.data.status}`,
+      );
+      return false;
+    }
+
+    const { status } = await withProviderControls(
+      '1inch:fusion-plus:order-status',
+      () => this.sdk.getOrderStatus(orderHash),
+      { maxAttempts: 1, shouldRecordFailure: () => false },
+    );
+
+    if (!FINAL_ORDER_STATUSES.has(status)) {
+      this.logger.log(
+        `[${orderHash}] fusion+ reconciliation status ${status} is not final`,
+      );
+      return false;
+    }
+
+    await this.updateOrderStatusAndNotify(
+      orderHash,
+      this.mapFusionPlusStatus(status),
+    );
+    this.logger.log(
+      `[${orderHash}] fusion+ reconciliation finalized order as ${status}`,
+    );
     return true;
   }
 

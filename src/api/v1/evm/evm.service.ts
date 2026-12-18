@@ -1,4 +1,8 @@
-import { BadRequestException, Injectable } from '@nestjs/common';
+import {
+  BadRequestException,
+  Injectable,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 import {
   Contract,
   FeeData,
@@ -10,6 +14,7 @@ import { ETH_ERC20_ABI } from '../common/abi/eth';
 import { BroadcastTransactionDto } from '../common/dto/broadcastTransaction.dto';
 import { GetTokenInfoDto } from '../common/dto/fetchTokenInfo.dto';
 import { PrepareTransactionDto } from '../common/dto/prepareTransaction.dto';
+import { EvmRpcRelayDto } from '../common/dto/evmRpcRelay.dto';
 import { SwapQuoteDto } from '../common/dto/swapQuote.dto';
 import { WalletAddressDto } from '../common/dto/walletAddress.dto';
 import { ChainEnum, SupportedWalletChain } from '../common/enums/chain.enum';
@@ -38,6 +43,11 @@ import { withProviderControls } from '../common/utils/retry.util';
 import { bumpEvmFee } from '../common/utils/evm-fee.util';
 import { ProviderService } from '../provider/provider.service';
 import { QuoterService } from '../quoter/quoter.service';
+import {
+  assertRelayChain,
+  assertRelayRequest,
+  type RelayRpcResponse,
+} from './evm-rpc-relay';
 import { UniswapService } from '../swap/uniswap/uniswap.service';
 
 type TokenBalanceDto = WalletAddressDto & { tokenAddress: string };
@@ -351,5 +361,76 @@ export class EvmService {
       swapQuoteDto,
       verifiedWallet,
     );
+  }
+
+  private readonly relayChainIds = new Map<ChainEnum, number>();
+  private static readonly RELAY_TIMEOUT_MS = 8000;
+
+  private relayProviderChain(chain: ChainEnum): ChainEnum {
+    if (chain === ChainEnum.BNB) return ChainEnum.BSC;
+    if (chain === ChainEnum.MATIC) return ChainEnum.POL;
+    return chain;
+  }
+
+  private async relaySend(
+    chain: ChainEnum,
+    method: string,
+    params: unknown[],
+  ): Promise<RelayRpcResponse> {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      const provider = this.providerService.getProvider(chain);
+      const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error('RPC relay timeout')),
+          EvmService.RELAY_TIMEOUT_MS,
+        );
+      });
+      const [resp] = (await Promise.race([
+        provider._send({ jsonrpc: '2.0', id: 1, method, params }),
+        timeout,
+      ])) as Array<Record<string, any>>;
+      if (!resp) throw new Error('Empty RPC response');
+      if (resp.error) {
+        return {
+          error: {
+            code: Number(resp.error.code),
+            message: String(resp.error.message ?? 'RPC error'),
+            ...(resp.error.data !== undefined ? { data: resp.error.data } : {}),
+          },
+        };
+      }
+      if (!('result' in resp)) throw new Error('Malformed RPC response');
+      return { result: resp.result };
+    } catch {
+      throw new ServiceUnavailableException('RPC relay unavailable');
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  private async relayChainId(chain: ChainEnum): Promise<number> {
+    const cached = this.relayChainIds.get(chain);
+    if (cached) return cached;
+    const { result, error } = await this.relaySend(chain, 'eth_chainId', []);
+    const id = typeof result === 'string' ? Number(BigInt(result)) : NaN;
+    if (error || !Number.isSafeInteger(id) || id <= 0) {
+      throw new ServiceUnavailableException('RPC relay unavailable');
+    }
+    this.relayChainIds.set(chain, id);
+    return id;
+  }
+
+  async relayRpc(
+    chain: string,
+    dto: EvmRpcRelayDto,
+  ): Promise<RelayRpcResponse> {
+    const key = this.relayProviderChain(assertRelayChain(chain));
+    assertRelayRequest(dto.method, dto.params);
+    const chainId = await this.relayChainId(key);
+    if (chainId !== dto.chainId) {
+      throw new BadRequestException('chainId does not match this network');
+    }
+    return this.relaySend(key, dto.method, dto.params);
   }
 }

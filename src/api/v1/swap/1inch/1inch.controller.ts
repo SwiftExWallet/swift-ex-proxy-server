@@ -10,6 +10,7 @@ import {
 import { InchSwapQuoteDto } from '../dto/swapQuote';
 import { InchService } from './1inch.service';
 import { FusionOrderDto } from '../dto/fusionOrder';
+import { FusionPermit2PrepareDto } from '../dto/fusionPermit2.dto';
 import { SubmitOrderDto } from '../dto/submitOrder';
 import {
   failClosedRateLimits,
@@ -91,6 +92,17 @@ export class inchController {
       req.wallet,
     );
     return data;
+  }
+
+  // Permit2 step before buildFusionOrder: says whether to approve Permit2, sign a
+  // PermitSingle, or keep the router-approval flow.
+  @Post('/fusion/permit2')
+  @BodySizeLimit(BODY_SIZE_LIMITS.standard, 'inch-fusion-permit2')
+  async prepareFusionPermit2(
+    @Req() req: any,
+    @Body() body: FusionPermit2PrepareDto,
+  ) {
+    return this.inchService.prepareFusionPermit2(body, req.wallet);
   }
 
   @Post('/buildFusionPlusOrder')
